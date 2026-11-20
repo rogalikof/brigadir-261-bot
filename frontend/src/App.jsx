@@ -25,7 +25,32 @@ const CONSTRUCTION_TOOLS = [
   { minDays: 56, icon: '📐', name: 'Нивелир геодезиста', desc: 'Идеальный уровень! 8 недель безупречной серии', glow: 'from-violet-500/30 to-fuchsia-500/20 border-violet-400/60 shadow-lg shadow-violet-950/60', bar: 'bg-violet-400', badge: 'text-violet-300 bg-violet-500/20 border-violet-400/50' },
   { minDays: 70, icon: '🏗️', name: 'Башенный кран АСиА', desc: 'Легенда стройки ПГС! 10+ недель абсолютного топа', glow: 'from-yellow-400/30 via-amber-500/20 to-rose-500/20 border-yellow-400/70 shadow-xl shadow-amber-900/40', bar: 'bg-gradient-to-r from-yellow-400 to-amber-500', badge: 'text-yellow-300 bg-yellow-500/20 border-yellow-400/60' }
 ];
+function toMinutes(hhmm) {
+  if (!hhmm || !hhmm.includes(':')) return 0;
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
 
+function formatCountdown(mins) {
+  if (mins <= 0) return 'меньше минуты';
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  if (h > 0 && m > 0) return `${h} ч ${m} мин`;
+  if (h > 0) return `${h} ч`;
+  return `${m} мин`;
+}
+
+function getCrimeaTime() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Moscow',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(new Date());
+  const m = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const hh = Number(m.hour === '24' ? '0' : m.hour);
+  const mm = Number(m.minute);
+  return { dateStr: `${m.year}-${m.month}-${m.day}`, nowMin: hh * 60 + mm };
+}
 function getToolInfo(days = 0) {
   let idx = 0;
   for (let i = 0; i < CONSTRUCTION_TOOLS.length; i++) {
@@ -67,7 +92,7 @@ export default function App() {
   const [showEditMyNameModal, setShowEditMyNameModal] = useState(false);
   const [myNewName, setMyNewName] = useState('');
 
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [selectedDate, setSelectedDate] = useState(() => getCrimeaTime().dateStr);
   const [scheduleItems, setScheduleItems] = useState([]);
   const [subjects, setSubjects] = useState([]);
   const [kfuSyncing, setKfuSyncing] = useState(false);
@@ -83,6 +108,11 @@ export default function App() {
   // Аудит и интерактивные графики
   const [myAudit, setMyAudit] = useState(null);
   const [showToolsModal, setShowToolsModal] = useState(false);
+  const [nowTime, setNowTime] = useState(() => new Date());
+  useEffect(() => {
+    const timer = setInterval(() => setNowTime(new Date()), 30000);
+    return () => clearInterval(timer);
+  }, []);
   const [auditScope, setAuditScope] = useState('mine'); // mine | group
   const [selectedWeekday, setSelectedWeekday] = useState(null);
   const [selectedAuditSubject, setSelectedAuditSubject] = useState(null);
@@ -451,8 +481,26 @@ export default function App() {
       setUploading(false);
     }
   };
+const currentPairInfo = useMemo(() => {
+    if (!scheduleItems?.length) return { item: null, badge: 'Пар на сегодня нет', status: 'empty' };
+    const { dateStr: todayLocal, nowMin } = getCrimeaTime();
+    if (selectedDate !== todayLocal) {
+      return { item: scheduleItems[0], badge: `Расписание на ${selectedDate}`, status: 'other' };
+    }
+    const running = scheduleItems.find(p => nowMin >= toMinutes(p.time_start) && nowMin <= toMinutes(p.time_end));
+    if (running) {
+      const left = toMinutes(running.time_end) - nowMin;
+      return { item: running, badge: `🟢 Идёт сейчас • ост. ${formatCountdown(left)}`, status: 'live' };
+    }
+    const upcoming = scheduleItems.find(p => toMinutes(p.time_start) > nowMin);
+    if (upcoming) {
+      const wait = toMinutes(upcoming.time_start) - nowMin;
+      return { item: upcoming, badge: `⏳ Через ${formatCountdown(wait)}`, status: 'upcoming' };
+    }
+    return { item: null, badge: '✅ На сегодня пары закончились', status: 'done' };
+  }, [scheduleItems, nowTime, selectedDate]);
 
-  const currentPair = useMemo(() => (scheduleItems?.length ? scheduleItems[0] : null), [scheduleItems]);
+  const currentPair = currentPairInfo.item;
   const currentPairCounters = useMemo(() => {
     const counts = { present: 0, late: 0, absent: 0, unknown: 0 };
     if (!currentPair || !journalData?.pairs) return counts;
@@ -725,7 +773,7 @@ export default function App() {
           <div className="space-y-5 animate-fadeIn">
             <div className="glass-panel rounded-2xl p-4 border border-indigo-500/20">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium text-indigo-300 uppercase tracking-wider flex items-center gap-1.5"><Clock className="w-3.5 h-3.5" /> {currentPair ? 'Текущая / Ближайшая пара' : 'Пар нет'}</span>
+                <span className="text-xs font-medium text-indigo-300 uppercase tracking-wider flex items-center gap-1.5"><Clock className="w-3.5 h-3.5" /> {currentPairInfo.badge}</span>
                 {currentPair && <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300">{currentPair.time_start} - {currentPair.time_end}</span>}
               </div>
 
@@ -980,48 +1028,94 @@ export default function App() {
             </div>
 
             <div className="space-y-3">
-              {scheduleItems?.length > 0 ? scheduleItems.map(item => (
-                <div key={item.id} className="glass-panel rounded-2xl p-4 border border-white/5 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="text-xs font-bold px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">{item.time_start} - {item.time_end}</span>
-                        <span className="text-xs text-slate-400 truncate">Ауд. <b>{item.room || '—'}</b></span>
-                      </div>
-                      <div className="flex items-center gap-2"><h3 className="text-base font-bold text-white">{item.subject_name}</h3><LessonTypeBadge type={item.lesson_type} /></div>
-                    </div>
-                    {isAdmin && (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button onClick={() => { setEditingSchedule(item); setScheduleForm({ subject_id: item.subject_id, date: item.date, time_start: item.time_start, time_end: item.time_end, room: item.room, lesson_type: item.lesson_type || '', homework_text: item.homework_text || '', notify: false }); setShowScheduleModal(true); }} className="p-1.5 text-slate-400 hover:text-indigo-400"><Edit2 className="w-3.5 h-3.5" /></button>
-                        <button onClick={async () => { if (window.confirm('Удалить пару?')) { await api.deleteSchedule(item.id); loadSchedule(selectedDate); } }} className="p-1.5 text-slate-400 hover:text-rose-400"><Trash2 className="w-3.5 h-3.5" /></button>
-                      </div>
-                    )}
-                  </div>
+               {scheduleItems?.length > 0 ? (() => {
+                const { dateStr: todayLocal, nowMin } = getCrimeaTime();
+                const isToday = selectedDate === todayLocal;
+                const hasLive = isToday && scheduleItems.some(p => nowMin >= toMinutes(p.time_start) && nowMin <= toMinutes(p.time_end));
+                const nextItem = isToday ? scheduleItems.find(p => toMinutes(p.time_start) > nowMin) : null;
 
-                  <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800/80 text-xs">
-                    <span className="font-semibold text-amber-400 block mb-1">📝 Домашнее задание:</span>
-                    <p className="text-slate-300">{item.homework_text || 'Задание не назначено'}</p>
-                  </div>
+                return scheduleItems.map((item, idx) => {
+                  const sMin = toMinutes(item.time_start);
+                  const eMin = toMinutes(item.time_end);
+                  const isLive = isToday && nowMin >= sMin && nowMin <= eMin;
+                  const isDone = isToday && nowMin > eMin;
+                  const isNext = isToday && nextItem?.id === item.id;
+                  const prevDone = idx > 0 && isToday && nowMin > toMinutes(scheduleItems[idx - 1].time_end);
+                  const showBreak = isNext && !hasLive && prevDone;
 
-                  {!isGuest && (
-                    <div className="flex items-center justify-between pt-2 border-t border-white/5">
-                      <span className="text-[11px] text-slate-400 flex items-center gap-1">
-                        Мой статус: {item.my_locked && <Lock className="w-3 h-3 text-amber-400" />}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {['present', 'late', 'absent'].map(sk => {
-                          const c = ATTENDANCE_CONFIG[sk];
-                          return (
-                            <button key={sk} disabled={Boolean(item.my_locked)} onClick={() => handleQuickAttendance(item.id, sk)} className={`px-2 py-1 rounded-lg text-[10px] font-semibold border ${item.my_status === sk ? c.color : 'bg-slate-900/60 border-slate-800 text-slate-400'} ${item.my_locked ? 'opacity-60 cursor-not-allowed' : ''}`}>
-                              {c.label}
-                            </button>
-                          );
-                        })}
+                  const cardStyle = isLive
+                    ? 'border-emerald-500/60 bg-emerald-950/20 shadow-lg shadow-emerald-950/40'
+                    : isNext
+                    ? 'border-amber-500/60 bg-amber-950/15 shadow-lg shadow-amber-950/30'
+                    : isDone
+                    ? 'border-white/5 opacity-60'
+                    : 'border-white/5';
+
+                  return (
+                    <React.Fragment key={item.id}>
+                      {showBreak && (
+                        <div className="rounded-xl px-4 py-2.5 bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs text-amber-200 font-semibold">
+                          <span>☕ Сейчас перемена</span>
+                          <span>До пары: {formatCountdown(sMin - nowMin)}</span>
+                        </div>
+                      )}
+
+                      <div className={`glass-panel rounded-2xl p-4 border space-y-3 transition-all ${cardStyle}`}>
+                        {isToday && (isLive || isNext || isDone) && (
+                          <div className="flex items-center justify-between text-[11px] font-bold">
+                            {isLive && <span className="text-emerald-400">🟢 Текущая пара • осталось {formatCountdown(eMin - nowMin)}</span>}
+                            {isNext && <span className="text-amber-400">🟠 Следующая пара • через {formatCountdown(sMin - nowMin)}</span>}
+                            {isDone && <span className="text-slate-400">✅ Пара прошла</span>}
+                          </div>
+                        )}
+
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-2 mb-1">
+                              <span className={`text-xs font-bold px-2 py-0.5 rounded-lg border ${
+                                isLive ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                : isNext ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                : 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30'
+                              }`}>{item.time_start} - {item.time_end}</span>
+                              <span className="text-xs text-slate-400 truncate">Ауд. <b>{item.room || '—'}</b></span>
+                            </div>
+                            <div className="flex items-center gap-2"><h3 className="text-base font-bold text-white">{item.subject_name}</h3><LessonTypeBadge type={item.lesson_type} /></div>
+                          </div>
+                          {isAdmin && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button onClick={() => { setEditingSchedule(item); setScheduleForm({ subject_id: item.subject_id, date: item.date, time_start: item.time_start, time_end: item.time_end, room: item.room, lesson_type: item.lesson_type || '', homework_text: item.homework_text || '', notify: false }); setShowScheduleModal(true); }} className="p-1.5 text-slate-400 hover:text-indigo-400"><Edit2 className="w-3.5 h-3.5" /></button>
+                              <button onClick={async () => { if (window.confirm('Удалить пару?')) { await api.deleteSchedule(item.id); loadSchedule(selectedDate); } }} className="p-1.5 text-slate-400 hover:text-rose-400"><Trash2 className="w-3.5 h-3.5" /></button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800/80 text-xs">
+                          <span className="font-semibold text-amber-400 block mb-1">📝 Домашнее задание:</span>
+                          <p className="text-slate-300">{item.homework_text || 'Задание не назначено'}</p>
+                        </div>
+
+                        {!isGuest && (
+                          <div className="flex items-center justify-between pt-2 border-t border-white/5">
+                            <span className="text-[11px] text-slate-400 flex items-center gap-1">
+                              Мой статус: {item.my_locked && <Lock className="w-3 h-3 text-amber-400" />}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {['present', 'late', 'absent'].map(sk => {
+                                const c = ATTENDANCE_CONFIG[sk];
+                                return (
+                                  <button key={sk} disabled={Boolean(item.my_locked)} onClick={() => handleQuickAttendance(item.id, sk)} className={`px-2 py-1 rounded-lg text-[10px] font-semibold border ${item.my_status === sk ? c.color : 'bg-slate-900/60 border-slate-800 text-slate-400'} ${item.my_locked ? 'opacity-60 cursor-not-allowed' : ''}`}>
+                                    {c.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  )}
-                </div>
-              )) : <div className="text-center py-12 text-slate-400 glass-panel rounded-2xl p-6 text-sm">На {selectedDate} пар не запланировано</div>}
+                    </React.Fragment>
+                  );
+                });
+              })() : <div className="text-center py-12 text-slate-400 glass-panel rounded-2xl p-6 text-sm">На {selectedDate} пар не запланировано</div>}
             </div>
           </div>
         )}
