@@ -17,7 +17,27 @@ const ATTENDANCE_CONFIG = {
 };
 
 const CATEGORIES = ["Все", "Конспект", "Методичка", "ДЗ", "Шпаргалка", "Другое"];
+const CONSTRUCTION_TOOLS = [
+  { minDays: 0, icon: '✏️', name: 'Карандаш прораба', desc: 'Черновик заложен! Держи серию 2 недели до первого апгрейда', glow: 'from-slate-500/20 to-indigo-500/20 border-indigo-500/30', bar: 'bg-indigo-500', badge: 'text-indigo-300 bg-indigo-500/15 border-indigo-500/30' },
+  { minDays: 14, icon: '📏', name: 'Лазерная рулетка', desc: 'Точность до миллиметра! 2 недели без единого прогула', glow: 'from-emerald-500/25 to-teal-500/15 border-emerald-500/50 shadow-lg shadow-emerald-950/50', bar: 'bg-emerald-500', badge: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/40' },
+  { minDays: 28, icon: '🧱', name: 'Мастерок каменщика', desc: 'Крепкая кладка! Целый месяц стабильной работы', glow: 'from-sky-500/25 to-cyan-500/15 border-sky-400/50 shadow-lg shadow-sky-950/50', bar: 'bg-sky-400', badge: 'text-sky-300 bg-sky-500/15 border-sky-400/40' },
+  { minDays: 42, icon: '🔨', name: 'Перфоратор Bosch', desc: 'Пробиваешь любую сессию! 6 недель в строю', glow: 'from-amber-500/25 to-orange-500/20 border-amber-400/60 shadow-lg shadow-amber-950/50', bar: 'bg-amber-400', badge: 'text-amber-300 bg-amber-500/20 border-amber-400/50' },
+  { minDays: 56, icon: '📐', name: 'Нивелир геодезиста', desc: 'Идеальный уровень! 8 недель безупречной серии', glow: 'from-violet-500/30 to-fuchsia-500/20 border-violet-400/60 shadow-lg shadow-violet-950/60', bar: 'bg-violet-400', badge: 'text-violet-300 bg-violet-500/20 border-violet-400/50' },
+  { minDays: 70, icon: '🏗️', name: 'Башенный кран АСиА', desc: 'Легенда стройки ПГС! 10+ недель абсолютного топа', glow: 'from-yellow-400/30 via-amber-500/20 to-rose-500/20 border-yellow-400/70 shadow-xl shadow-amber-900/40', bar: 'bg-gradient-to-r from-yellow-400 to-amber-500', badge: 'text-yellow-300 bg-yellow-500/20 border-yellow-400/60' }
+];
 
+function getToolInfo(days = 0) {
+  let idx = 0;
+  for (let i = 0; i < CONSTRUCTION_TOOLS.length; i++) {
+    if (days >= CONSTRUCTION_TOOLS[i].minDays) idx = i;
+  }
+  const current = CONSTRUCTION_TOOLS[idx];
+  const next = CONSTRUCTION_TOOLS[idx + 1] || null;
+  const daysIntoStage = next ? days - current.minDays : 14;
+  const progressPct = next ? Math.min(100, Math.round((daysIntoStage / 14) * 100)) : 100;
+  const daysLeft = next ? Math.max(0, next.minDays - days) : 0;
+  return { current, next, daysIntoStage, progressPct, daysLeft, level: idx + 1 };
+}
 function LessonTypeBadge({ type }) {
   if (!type) return null;
   const u = type.toUpperCase();
@@ -62,6 +82,7 @@ export default function App() {
 
   // Аудит и интерактивные графики
   const [myAudit, setMyAudit] = useState(null);
+  const [showToolsModal, setShowToolsModal] = useState(false);
   const [auditScope, setAuditScope] = useState('mine'); // mine | group
   const [selectedWeekday, setSelectedWeekday] = useState(null);
   const [selectedAuditSubject, setSelectedAuditSubject] = useState(null);
@@ -470,6 +491,43 @@ export default function App() {
 
     return (
       <div className="space-y-4">
+        {/* Инструмент серии (эволюция каждые 2 недели) */}
+     {(() => {
+       const days = s.streak_days || 0;
+       const tool = getToolInfo(days);
+       return (
+         <button
+           onClick={() => setShowToolsModal(true)}
+           className={`w-full text-left rounded-2xl p-4 border bg-gradient-to-br ${tool.current.glow} transition-all active:scale-[0.99] space-y-3`}
+         >
+           <div className="flex items-center justify-between gap-3">
+             <div className="flex items-center gap-3">
+               <div className="w-12 h-12 rounded-2xl bg-slate-950/60 border border-white/10 flex items-center justify-center text-2xl shadow-inner">
+                 {tool.current.icon}
+               </div>
+               <div>
+                 <div className="flex items-center gap-1.5">
+                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300">Ранг {tool.level}/6 • Серия {days} дн.</span>
+                 </div>
+                 <h4 className="text-base font-extrabold text-white">{tool.current.name}</h4>
+                 <p className="text-[11px] text-slate-300/90">{tool.current.desc}</p>
+               </div>
+             </div>
+           </div>
+
+           <div className="space-y-1">
+             <div className="flex justify-between text-[10px] font-semibold text-slate-300">
+               <span>{tool.next ? `До «${tool.next.icon} ${tool.next.name}»` : 'Максимальный ранг открыт!'}</span>
+               <span>{tool.next ? `${tool.daysIntoStage} / 14 дн.` : '🏆 MAX'}</span>
+             </div>
+             <div className="w-full h-2 bg-slate-950/70 rounded-full overflow-hidden border border-white/5">
+               <div className={`h-full rounded-full transition-all duration-500 ${tool.current.bar}`} style={{ width: `${tool.progressPct}%` }} />
+             </div>
+             <span className="text-[10px] text-indigo-300/90 block text-right">Нажми, чтобы открыть всю коллекцию →</span>
+           </div>
+         </button>
+       );
+     })()}
         {/* Главная карточка с кольцевой диаграммой */}
         <div className="glass-panel rounded-2xl p-4 border border-indigo-500/20 space-y-4">
           <div className="flex items-center justify-between">
@@ -1261,7 +1319,43 @@ export default function App() {
           </div>
         </div>
       )}
+{showToolsModal && (
+     <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
+       <div className="glass-dropdown w-full max-w-md rounded-2xl p-5 border border-indigo-500/30 space-y-4 max-h-[85vh] flex flex-col">
+         <div className="flex justify-between items-center border-b border-white/10 pb-3">
+           <div>
+             <h3 className="text-base font-bold text-white">🏗️ Путь строителя ПГС</h3>
+             <p className="text-[11px] text-slate-400">Инструмент обновляется каждые 2 недели без прогулов</p>
+           </div>
+           <button onClick={() => setShowToolsModal(false)}><X className="w-5 h-5 text-slate-400" /></button>
+         </div>
 
+         <div className="overflow-y-auto space-y-2.5 text-xs pr-1">
+           {CONSTRUCTION_TOOLS.map((t, idx) => {
+             const days = myAudit?.summary?.streak_days || 0;
+             const unlocked = days >= t.minDays;
+             const isCurrent = getToolInfo(days).level === idx + 1;
+             return (
+               <div key={t.name} className={`p-3 rounded-2xl border flex items-center gap-3 ${isCurrent ? `bg-gradient-to-r ${t.glow}` : unlocked ? 'bg-slate-900/70 border-emerald-500/30' : 'bg-slate-950/60 border-slate-800/70 opacity-60'}`}>
+                 <div className="w-11 h-11 rounded-xl bg-slate-950/70 border border-white/10 flex items-center justify-center text-2xl shrink-0">
+                   {unlocked ? t.icon : '🔒'}
+                 </div>
+                 <div className="flex-1 min-w-0">
+                   <div className="flex items-center justify-between gap-2">
+                     <h4 className="font-bold text-white truncate">{t.name}</h4>
+                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${unlocked ? t.badge : 'text-slate-400 bg-slate-800 border-slate-700'}`}>
+                       {t.minDays === 0 ? 'Старт' : `${t.minDays} дн. (${t.minDays / 7} нед.)`}
+                     </span>
+                   </div>
+                   <p className="text-[11px] text-slate-300 mt-0.5">{t.desc}</p>
+                 </div>
+               </div>
+             );
+           })}
+         </div>
+       </div>
+     </div>
+   )}
       {toast && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl glass-dropdown shadow-2xl border border-white/20 text-xs font-semibold text-white flex items-center gap-2">
           <Sparkles className="w-4 h-4 text-indigo-400" /><span>{toast.message}</span>

@@ -998,9 +998,14 @@ async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = De
     better_than = round((sum(1 for p in all_pcts if p <= percent) / len(all_pcts)) * 100) if all_pcts else 100
 
     streak = 0
-    for att, _, _ in rows:
-        if att.status in ("present", "late"): streak += 1
-        elif att.status == "absent": break
+    streak_dates = set()
+    for att, sched, _ in rows:
+        if att.status in ("present", "late"):
+            streak += 1
+            streak_dates.add(sched.date)
+        elif att.status == "absent":
+            break
+    streak_days = len(streak_dates)
 
     by_subject = []
     for item in subj_map.values():
@@ -1020,6 +1025,7 @@ async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = De
         "summary": {
             "present": p_cnt, "late": l_cnt, "absent": a_cnt, "excused": e_cnt,
             "total": total, "percent": percent, "streak": streak,
+            "total": total, "percent": percent, "streak": streak, "streak_days": streak_days,
             "group_avg_percent": group_avg_percent, "better_than_percent": better_than,
             "best_subject": by_subject[0]["subject"] if by_subject else None,
             "risk_subject": sorted(by_subject, key=lambda x: (-x["absent"], x["percent"]))[0]["subject"] if by_subject and any(x["absent"] > 0 for x in by_subject) else None
