@@ -1,7 +1,3 @@
-/**
- * API клиент для Telegram Mini App "Староста"
- */
-
 export function getTelegramWebApp() {
   if (typeof window !== 'undefined' && window.Telegram && window.Telegram.WebApp) {
     return window.Telegram.WebApp;
@@ -26,7 +22,6 @@ export function initTelegram() {
 function getAuthHeaders() {
   const tg = getTelegramWebApp();
   const headers = {};
-
   if (tg && tg.initData) {
     headers['X-Telegram-Init-Data'] = tg.initData;
   } else {
@@ -36,16 +31,8 @@ function getAuthHeaders() {
 }
 
 async function request(url, options = {}) {
-  const defaultHeaders = getAuthHeaders();
-  const mergedHeaders = {
-    ...defaultHeaders,
-    ...(options.headers || {})
-  };
-
-  const response = await fetch(url, {
-    ...options,
-    headers: mergedHeaders
-  });
+  const mergedHeaders = { ...getAuthHeaders(), ...(options.headers || {}) };
+  const response = await fetch(url, { ...options, headers: mergedHeaders });
 
   if (!response.ok) {
     let errorDetail = `Ошибка ${response.status}`;
@@ -62,38 +49,50 @@ async function request(url, options = {}) {
   if (contentType.includes('application/vnd.openxmlformats-officedocument') || contentType.includes('application/octet-stream')) {
     return response.blob();
   }
-
   return response.json();
 }
 
 export const api = {
   getConfig: () => request('/api/config'),
-
   getMe: () => request('/api/auth/me'),
   setProfile: (full_name) => request('/api/auth/set-profile', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ full_name })
   }),
+  enterGuest: () => request('/api/auth/enter-guest', { method: 'POST' }),
   adminLogin: (password) => request('/api/auth/admin-login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password })
   }),
-  adminLogout: () => request('/api/auth/admin-logout', {
-    method: 'POST'
-  }),
+  adminLogout: () => request('/api/auth/admin-logout', { method: 'POST' }),
 
-  getUsers: () => request('/api/users'),
+  getUsers: (includeBlocked = false) => request(`/api/users?include_blocked=${includeBlocked}`),
   addManualStudent: (full_name) => request('/api/users/manual', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ full_name })
   }),
-  deleteUser: (userId) => request(`/api/users/${userId}`, {
-    method: 'DELETE'
+  importStudents: (lines) => request('/api/users/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lines })
   }),
+  updateStudent: (userId, data) => request(`/api/users/${userId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  }),
+  deleteUser: (userId) => request(`/api/users/${userId}`, { method: 'DELETE' }),
   toggleNotify: () => request('/api/users/toggle-notify', { method: 'PATCH' }),
+
+  getAuthRequests: () => request('/api/auth-requests'),
+  resolveAuthRequest: (reqId, data) => request(`/api/auth-requests/${reqId}/resolve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  }),
 
   getSubjects: () => request('/api/subjects'),
   createSubject: (name) => request('/api/subjects', {
@@ -102,10 +101,7 @@ export const api = {
     body: JSON.stringify({ name })
   }),
 
-  getSchedule: (dateStr) => {
-    const q = dateStr ? `?date=${encodeURIComponent(dateStr)}` : '';
-    return request(`/api/schedule${q}`);
-  },
+  getSchedule: (dateStr) => request(`/api/schedule${dateStr ? `?date=${encodeURIComponent(dateStr)}` : ''}`),
   createSchedule: (data) => request('/api/schedule', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -116,22 +112,18 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data)
   }),
-  deleteSchedule: (id) => request(`/api/schedule/${id}`, {
-    method: 'DELETE'
-  }),
-  syncKfuSchedule: () => request('/api/schedule/sync-kfu', {
-    method: 'POST'
-  }),
+  deleteSchedule: (id) => request(`/api/schedule/${id}`, { method: 'DELETE' }),
+  syncKfuSchedule: () => request('/api/schedule/sync-kfu', { method: 'POST' }),
 
   quickAttendance: (schedule_id, status) => request('/api/attendance/quick', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ schedule_id, status })
   }),
+  getMyAudit: () => request('/api/attendance/my-audit'),
   getJournal: (params = {}) => {
     const sp = new URLSearchParams();
     if (params.date) sp.append('date', params.date);
-    if (params.schedule_id) sp.append('schedule_id', params.schedule_id);
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     return request(`/api/attendance/journal${qs}`);
   },
@@ -141,17 +133,9 @@ export const api = {
     body: JSON.stringify(items)
   }),
   getAttendanceStats: (threshold = 5) => request(`/api/attendance/stats?threshold=${threshold}`),
-  downloadExportExcel: async (dateFrom, dateTo) => {
-    const sp = new URLSearchParams();
-    if (dateFrom) sp.append('date_from', dateFrom);
-    if (dateTo) sp.append('date_to', dateTo);
-    const qs = sp.toString() ? `?${sp.toString()}` : '';
-
-    const headers = getAuthHeaders();
-    const res = await fetch(`/api/attendance/export${qs}`, { headers });
-    if (!res.ok) {
-      throw new Error(`Ошибка выгрузки: ${res.status}`);
-    }
+  downloadExportExcel: async () => {
+    const res = await fetch('/api/attendance/export', { headers: getAuthHeaders() });
+    if (!res.ok) throw new Error(`Ошибка выгрузки: ${res.status}`);
     const blob = await res.blob();
     const downloadUrl = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -163,28 +147,18 @@ export const api = {
     window.URL.revokeObjectURL(downloadUrl);
   },
 
-  getMaterials: (params = {}) => {
-    const sp = new URLSearchParams();
-    if (params.subject_id) sp.append('subject_id', params.subject_id);
-    if (params.schedule_id) sp.append('schedule_id', params.schedule_id);
-    if (params.category) sp.append('category', params.category);
-    const qs = sp.toString() ? `?${sp.toString()}` : '';
-    return request(`/api/materials${qs}`);
-  },
-  uploadMaterial: async (formData) => {
-    const headers = getAuthHeaders();
-    const res = await fetch('/api/materials/upload', {
+  getMaterials: () => request('/api/materials'),
+  uploadMaterialsBatch: async (formData) => {
+    const res = await fetch('/api/materials/upload-batch', {
       method: 'POST',
-      headers,
+      headers: getAuthHeaders(),
       body: formData
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: 'Ошибка загрузки' }));
-      throw new Error(err.detail || 'Ошибка загрузки файла');
+      throw new Error(err.detail || 'Ошибка загрузки файлов');
     }
     return res.json();
   },
-  deleteMaterial: (id) => request(`/api/materials/${id}`, {
-    method: 'DELETE'
-  })
+  deleteMaterial: (id) => request(`/api/materials/${id}`, { method: 'DELETE' })
 };

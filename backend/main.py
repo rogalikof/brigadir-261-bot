@@ -1,6 +1,5 @@
 """
 Telegram-бот и WebApp API "Староста" для студенческой группы С(ПГС)-б-о 261 АСиА
-Единый модуль запуска FastAPI + Aiogram 3
 """
 
 import os
@@ -11,15 +10,15 @@ import io
 import uuid
 import asyncio
 import logging
+from difflib import SequenceMatcher
 from pathlib import Path
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Optional, List, Dict, Any
 from urllib.parse import parse_qsl
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 
-# Загружаем .env из корня проекта или из backend
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
 ENV_PATH = ROOT_DIR / ".env"
@@ -28,7 +27,6 @@ if not ENV_PATH.exists():
 load_dotenv(dotenv_path=ENV_PATH)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "12345").strip()
 GROUP_NAME = os.getenv("GROUP_NAME", "С(ПГС)-б-о 261 АСиА").strip()
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://example.com").strip()
@@ -39,7 +37,6 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = BASE_DIR / "starosta.db"
 
-# Поддержка и локального SQLite, и облачного PostgreSQL (Supabase/Render)
 RAW_DB_URL = os.getenv("DATABASE_URL", "").strip()
 if RAW_DB_URL:
     if RAW_DB_URL.startswith("postgres://"):
@@ -51,14 +48,9 @@ if RAW_DB_URL:
 else:
     DATABASE_URL = f"sqlite+aiosqlite:///{DB_PATH}"
 
-# Логирование
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("starosta")
 
-# SQLAlchemy
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy import (
@@ -66,7 +58,6 @@ from sqlalchemy import (
     DateTime, ForeignKey, UniqueConstraint, select, func, delete, text
 )
 
-# FastAPI & Starlette
 from fastapi import (
     FastAPI, Depends, HTTPException, Query, UploadFile,
     File, Form, Header, status, BackgroundTasks
@@ -76,13 +67,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse
 from pydantic import BaseModel
 
-# Aiogram 3
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.client.session.aiohttp import AiohttpSession
 
-# OpenPyXL
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -103,9 +92,25 @@ class User(Base):
     role = Column(String(50), default="student", nullable=False)  # "admin" | "student"
     notify_enabled = Column(Boolean, default=True, nullable=False)
     profile_completed = Column(Boolean, default=False, nullable=False)
+    is_active = Column(Boolean, default=False, nullable=False)
+    is_guest = Column(Boolean, default=False, nullable=False)
+    is_blocked = Column(Boolean, default=False, nullable=False)
+    deputy_until = Column(DateTime, nullable=True)
 
     attendances = relationship("Attendance", back_populates="user", cascade="all, delete-orphan")
     materials = relationship("Material", back_populates="author")
+
+
+class AuthRequest(Base):
+    __tablename__ = "auth_requests"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    telegram_id = Column(BigInteger, index=True, nullable=False)
+    username = Column(String(255), nullable=True)
+    tg_name = Column(String(255), nullable=True)
+    entered_fio = Column(String(255), nullable=False)
+    status = Column(String(30), default="pending", nullable=False)  # pending | approved | guest | blocked
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
 class Subject(Base):
@@ -123,10 +128,11 @@ class Schedule(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     subject_id = Column(Integer, ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False)
-    date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
-    time_start = Column(String(10), nullable=False)        # HH:MM
-    time_end = Column(String(10), nullable=False)          # HH:MM
+    date = Column(String(10), nullable=False, index=True)
+    time_start = Column(String(10), nullable=False)
+    time_end = Column(String(10), nullable=False)
     room = Column(String(255), nullable=False, default="")
+    lesson_type = Column(String(20), nullable=False, default="")  # ЛК | ПЗ | ЛР
     homework_text = Column(Text, nullable=True)
 
     subject = relationship("Subject", back_populates="schedules")
@@ -140,7 +146,7 @@ class Attendance(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     schedule_id = Column(Integer, ForeignKey("schedule.id", ondelete="CASCADE"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    status = Column(String(20), default="unknown", nullable=False)  # present, late, absent, excused, unknown
+    status = Column(String(20), default="unknown", nullable=False)
 
     __table_args__ = (
         UniqueConstraint("schedule_id", "user_id", name="uq_schedule_user_attendance"),
@@ -177,8 +183,63 @@ async def get_db():
 
 
 # ==========================================
-# 2. ВАЛИДАЦИЯ INIT_DATA И АВТОРИЗАЦИЯ
+# 2. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (ФИО, РОЛИ, AUTH)
 # ==========================================
+def norm_fio(text_val: str) -> str:
+    return " ".join((text_val or "").lower().replace("ё", "е").split())
+
+
+def match_fio_score(entered: str, candidate: str) -> float:
+    e_norm = norm_fio(entered)
+    c_norm = norm_fio(candidate)
+    if not e_norm or not c_norm:
+        return 0.0
+    if e_norm == c_norm:
+        return 1.0
+
+    e_tokens = e_norm.split()
+    c_tokens = c_norm.split()
+
+    # Если все введённые слова совпадают (или почти совпадают) со словами кандидата
+    if len(e_tokens) <= len(c_tokens):
+        matched_scores = []
+        used = set()
+        for et in e_tokens:
+            best = 0.0
+            best_idx = -1
+            for idx, ct in enumerate(c_tokens):
+                if idx in used:
+                    continue
+                if ct == et:
+                    sc = 1.0
+                elif len(et) >= 3 and ct.startswith(et):
+                    sc = 0.92
+                else:
+                    sc = SequenceMatcher(None, et, ct).ratio()
+                if sc > best:
+                    best = sc
+                    best_idx = idx
+            if best_idx >= 0 and best >= 0.76:
+                used.add(best_idx)
+                matched_scores.append(best)
+        if len(matched_scores) == len(e_tokens):
+            return sum(matched_scores) / len(matched_scores)
+
+    return SequenceMatcher(None, e_norm, c_norm).ratio()
+
+
+def get_effective_role(user: User) -> str:
+    if user.is_blocked:
+        return "blocked"
+    if user.role == "admin":
+        return "admin"
+    if user.deputy_until and user.deputy_until > datetime.utcnow():
+        return "deputy"
+    if user.is_guest:
+        return "guest"
+    return "student"
+
+
 def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict[str, Any]]:
     if not init_data or not bot_token:
         return None
@@ -188,9 +249,7 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict
         if not received_hash:
             return None
 
-        data_check_list = [f"{k}={v}" for k, v in sorted(parsed.items())]
-        data_check_string = "\n".join(data_check_list)
-
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
         secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
         calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -198,11 +257,9 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict
             return None
 
         user_raw = parsed.get("user")
-        if user_raw:
-            return json.loads(user_raw)
-        return parsed
+        return json.loads(user_raw) if user_raw else parsed
     except Exception as e:
-        logger.warning(f"Ошибка проверки initData: {e}")
+        logger.warning(f"Ошибка initData: {e}")
         return None
 
 
@@ -235,10 +292,8 @@ async def get_current_user(
     if not telegram_id:
         return None
 
-    stmt = select(User).where(User.telegram_id == telegram_id)
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
-
+    res = await db.execute(select(User).where(User.telegram_id == telegram_id))
+    user = res.scalar_one_or_none()
     full_name = f"{first_name} {last_name}".strip() or f"User_{telegram_id}"
 
     if not user:
@@ -247,30 +302,54 @@ async def get_current_user(
             full_name=full_name,
             username=username,
             role="student",
-            notify_enabled=True
+            notify_enabled=True,
+            profile_completed=False,
+            is_active=True,
+            is_guest=False,
+            is_blocked=False
         )
         db.add(user)
         await db.commit()
         await db.refresh(user)
+    else:
+        changed = False
+        if username and user.username != username:
+            user.username = username
+            changed = True
+        if not user.is_active:
+            user.is_active = True
+            changed = True
+        if changed:
+            await db.commit()
+            await db.refresh(user)
 
     return user
 
 
 async def require_user(user: Optional[User] = Depends(get_current_user)) -> User:
     if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Необходима авторизация через Telegram WebApp"
-        )
+        raise HTTPException(status_code=401, detail="Необходима авторизация")
+    if user.is_blocked:
+        raise HTTPException(status_code=403, detail="Ваш доступ заблокирован старостой")
+    return user
+
+
+async def require_member(user: User = Depends(require_user)) -> User:
+    if user.is_guest:
+        raise HTTPException(status_code=403, detail="В режиме гостя доступно только чтение")
     return user
 
 
 async def require_admin(user: User = Depends(require_user)) -> User:
     if user.role != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Доступно только старосте / администратору"
-        )
+        raise HTTPException(status_code=403, detail="Доступно только старосте")
+    return user
+
+
+async def require_attendance_editor(user: User = Depends(require_user)) -> User:
+    eff = get_effective_role(user)
+    if eff not in ("admin", "deputy"):
+        raise HTTPException(status_code=403, detail="Доступно только старосте или его заму")
     return user
 
 
@@ -286,7 +365,6 @@ def create_bot() -> Optional[Bot]:
     if TELEGRAM_PROXY:
         try:
             session = AiohttpSession(proxy=TELEGRAM_PROXY)
-            logger.info(f"Telegram-бот подключен через прокси: {TELEGRAM_PROXY}")
             return Bot(token=BOT_TOKEN, session=session)
         except Exception as e:
             logger.warning(f"Не удалось подключить прокси: {e}")
@@ -304,10 +382,8 @@ async def handle_start(message: types.Message):
         return
 
     async with async_session() as session:
-        stmt = select(User).where(User.telegram_id == tg_user.id)
-        res = await session.execute(stmt)
+        res = await session.execute(select(User).where(User.telegram_id == tg_user.id))
         user = res.scalar_one_or_none()
-
         display_name = tg_user.full_name or f"Студент {tg_user.id}"
 
         if not user:
@@ -316,143 +392,107 @@ async def handle_start(message: types.Message):
                 full_name=display_name,
                 username=tg_user.username,
                 role="student",
-                notify_enabled=True
+                notify_enabled=True,
+                profile_completed=False,
+                is_active=True
             )
             session.add(user)
             await session.commit()
         else:
-            user.full_name = display_name
+            # ВАЖНО: не перезаписываем full_name, если профиль уже заполнен!
             user.username = tg_user.username
+            user.is_active = True
+            if not user.profile_completed:
+                user.full_name = display_name
             await session.commit()
-
-    role_text = "👑 Староста (Администратор)" if user.role == "admin" else "🎓 Студент"
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="📱 Открыть приложение",
-                    web_app=WebAppInfo(url=WEBAPP_URL)
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔔 Уведомления: Вкл/Выкл",
-                    callback_data="toggle_notifications"
-                )
-            ]
+            [InlineKeyboardButton(text="📱 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL))],
+            [InlineKeyboardButton(text="🔔 Уведомления: Вкл/Выкл", callback_data="toggle_notifications")]
         ]
     )
 
     greeting = (
         f"👋 Привет, {tg_user.first_name}!\n\n"
-        f"Добро пожаловать в систему «Староста» для студенческой группы 🏛 <b>{GROUP_NAME}</b>.\n\n"
-        f"Твой статус: <b>{role_text}</b>\n\n"
-        f"Через Mini App ты можешь:\n"
-        f"• Смотреть расписание пар КФУ и актуальное домашнее задание\n"
-        f"• Отмечать присутствие на занятиях\n"
-        f"• Скачивать учебные материалы (конспекты, методички, шпаргалки)\n"
-        f"• Следить за журналом посещаемости и статистикой\n\n"
-        f"Нажми кнопку ниже, чтобы войти в приложение 👇"
+        f"Добро пожаловать в систему «Староста» группы 🏛 <b>{GROUP_NAME}</b>.\n\n"
+        f"Нажми кнопку ниже, чтобы открыть приложение 👇"
     )
-
     await message.answer(greeting, parse_mode="HTML", reply_markup=keyboard)
 
 
 @dp.callback_query(F.data == "toggle_notifications")
 async def handle_toggle_callback(callback: types.CallbackQuery):
     async with async_session() as session:
-        stmt = select(User).where(User.telegram_id == callback.from_user.id)
-        res = await session.execute(stmt)
+        res = await session.execute(select(User).where(User.telegram_id == callback.from_user.id))
         user = res.scalar_one_or_none()
         if user:
             user.notify_enabled = not user.notify_enabled
             await session.commit()
-            status_str = "включены 🔔" if user.notify_enabled else "отключены 🔕"
-            await callback.answer(f"Уведомления {status_str}", show_alert=True)
+            s = "включены 🔔" if user.notify_enabled else "отключены 🔕"
+            await callback.answer(f"Уведомления {s}", show_alert=True)
         else:
             await callback.answer("Сначала напишите /start", show_alert=True)
-
-
-@dp.message(Command("help"))
-async def handle_help(message: types.Message):
-    text = (
-        f"ℹ️ <b>Справка бота «Староста» ({GROUP_NAME})</b>\n\n"
-        f"/start — Регистрация и кнопка запуска WebApp\n"
-        f"/help — Данная справка\n"
-        f"/status — Твой профиль и статус уведомлений\n"
-        f"/notify — Переключить уведомления об изменениях в расписании и новых файлах\n"
-    )
-    await message.answer(text, parse_mode="HTML")
-
-
-@dp.message(Command("status"))
-async def handle_status(message: types.Message):
-    async with async_session() as session:
-        stmt = select(User).where(User.telegram_id == message.from_user.id)
-        res = await session.execute(stmt)
-        user = res.scalar_one_or_none()
-
-    if not user:
-        await message.answer("Ты еще не зарегистрирован в базе. Отправь /start.")
-        return
-
-    role_str = "Староста (Админ)" if user.role == "admin" else "Студент"
-    notify_str = "Включены ✅" if user.notify_enabled else "Выключены ❌"
-
-    msg = (
-        f"👤 <b>Профиль студента:</b>\n"
-        f"ФИО: {user.full_name}\n"
-        f"Группа: {GROUP_NAME}\n"
-        f"Роль: <b>{role_str}</b>\n"
-        f"Уведомления: <b>{notify_str}</b>"
-    )
-    await message.answer(msg, parse_mode="HTML")
 
 
 @dp.message(Command("notify"))
 async def handle_notify_toggle(message: types.Message):
     async with async_session() as session:
-        stmt = select(User).where(User.telegram_id == message.from_user.id)
-        res = await session.execute(stmt)
+        res = await session.execute(select(User).where(User.telegram_id == message.from_user.id))
         user = res.scalar_one_or_none()
         if not user:
             await message.answer("Сначала запусти /start.")
             return
-
         user.notify_enabled = not user.notify_enabled
         await session.commit()
         state = "включены 🔔" if user.notify_enabled else "выключены 🔕"
-        await message.answer(f"Уведомления успешно {state}.")
+        await message.answer(f"Уведомления {state}.")
 
 
 # ==========================================
-# 4. РАССЫЛКА УВЕДОМЛЕНИЙ
+# 4. РАССЫЛКИ И УВЕДОМЛЕНИЯ
 # ==========================================
-async def broadcast_notification(text: str):
+async def broadcast_notification(text_msg: str):
     if not bot:
-        logger.warning("Бот не инициализирован, пропуск отправки уведомления.")
         return
-
     try:
         async with async_session() as session:
-            stmt = select(User.telegram_id).where(User.notify_enabled == True)
-            res = await session.execute(stmt)
-            telegram_ids = res.scalars().all()
+            stmt = select(User.telegram_id).where(
+                User.notify_enabled == True,
+                User.is_blocked == False,
+                User.is_guest == False,
+                User.telegram_id > 0
+            )
+            telegram_ids = (await session.execute(stmt)).scalars().all()
 
-        logger.info(f"Рассылка уведомления {len(telegram_ids)} получателям...")
         for tg_id in telegram_ids:
             try:
-                await bot.send_message(chat_id=tg_id, text=text, parse_mode="HTML")
+                await bot.send_message(chat_id=tg_id, text=text_msg, parse_mode="HTML")
                 await asyncio.sleep(0.05)
-            except Exception as e:
-                logger.debug(f"Не удалось отправить уведомление пользователю {tg_id}: {e}")
+            except Exception:
+                pass
     except Exception as e:
-        logger.error(f"Ошибка в broadcast_notification: {e}")
+        logger.error(f"Ошибка broadcast: {e}")
+
+
+async def notify_admins(text_msg: str):
+    if not bot:
+        return
+    try:
+        async with async_session() as session:
+            stmt = select(User.telegram_id).where(User.role == "admin", User.telegram_id > 0)
+            admin_ids = (await session.execute(stmt)).scalars().all()
+        for aid in admin_ids:
+            try:
+                await bot.send_message(chat_id=aid, text=text_msg, parse_mode="HTML")
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 # ==========================================
-# 5. СИНХРОНИЗАЦИЯ РАСПИСАНИЯ КФУ (ОБЩАЯ ФУНКЦИЯ)
+# 5. СИНХРОНИЗАЦИЯ РАСПИСАНИЯ КФУ
 # ==========================================
 async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
     try:
@@ -467,15 +507,13 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
     subjects_added = 0
 
     subj_cache: Dict[str, int] = {}
-    subj_rows = await db.execute(select(Subject))
-    for s in subj_rows.scalars():
+    for s in (await db.execute(select(Subject))).scalars():
         subj_cache[s.name] = s.id
 
     for lesson in lessons:
         subject_name = lesson["subject"].strip()
         if not subject_name:
             continue
-
         if subject_name not in subj_cache:
             new_subj = Subject(name=subject_name)
             db.add(new_subj)
@@ -484,18 +522,18 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
             subjects_added += 1
 
         subject_id = subj_cache[subject_name]
-
         stmt = select(Schedule).where(
             Schedule.subject_id == subject_id,
             Schedule.date == lesson["date"],
             Schedule.time_start == lesson["time_start"],
         )
-        res = await db.execute(stmt)
-        existing = res.scalar_one_or_none()
+        existing = (await db.execute(stmt)).scalar_one_or_none()
+        l_type = lesson.get("lesson_type", "")
 
         if existing:
             existing.time_end = lesson["time_end"]
             existing.room = lesson["room"]
+            existing.lesson_type = l_type
             updated += 1
         else:
             db.add(Schedule(
@@ -504,6 +542,7 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
                 time_start=lesson["time_start"],
                 time_end=lesson["time_end"],
                 room=lesson["room"],
+                lesson_type=l_type,
                 homework_text=None,
             ))
             added += 1
@@ -522,53 +561,58 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
 
 
 # ==========================================
-# 6. FASTAPI ПРИЛОЖЕНИЕ И LIFESPAN
+# 6. LIFESPAN И МИГРАЦИИ
 # ==========================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        try:
-            await conn.execute(text("ALTER TABLE users ADD COLUMN profile_completed BOOLEAN NOT NULL DEFAULT FALSE"))
-        except Exception:
-            pass
-    logger.info("Таблицы базы данных проверены/созданы.")
+        migrations = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS deputy_until TIMESTAMP NULL",
+            "ALTER TABLE schedule ADD COLUMN IF NOT EXISTS lesson_type VARCHAR(20) NOT NULL DEFAULT ''",
+        ]
+        for sql_stmt in migrations:
+            try:
+                await conn.execute(text(sql_stmt))
+            except Exception:
+                # SQLite fallback без IF NOT EXISTS
+                try:
+                    await conn.execute(text(sql_stmt.replace(" IF NOT EXISTS", "")))
+                except Exception:
+                    pass
 
     bot_task = None
     stop_polling_event = asyncio.Event()
 
     async def polling_loop():
-        retry_delay = 5
         while not stop_polling_event.is_set():
             try:
-                logger.info("Запуск Telegram-бота (polling)...")
                 await dp.start_polling(bot, handle_signals=False)
-                logger.warning(f"Polling завершился. Переподключение через {retry_delay}с...")
             except asyncio.CancelledError:
-                logger.info("Polling отменён.")
                 return
             except Exception as e:
-                logger.error(f"Ошибка polling: {e!r}. Повтор через {retry_delay}с...")
+                logger.error(f"Ошибка polling: {e!r}")
             if stop_polling_event.is_set():
                 break
-            await asyncio.sleep(retry_delay)
+            await asyncio.sleep(5)
 
     if bot:
         bot_task = asyncio.create_task(polling_loop())
 
     async def kfu_daily_sync():
-        await asyncio.sleep(2)
+        await asyncio.sleep(5)
         while True:
             try:
-                logger.info("Автосинхронизация расписания КФУ...")
                 async with async_session() as session:
-                    res = await run_kfu_sync(session)
-                logger.info(f"Авто-КФУ sync: +{res['added']} new, ~{res['updated']} updated, {res['subjects_added']} subjects")
+                    await run_kfu_sync(session)
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                logger.error(f"Ошибка автосинхронизации КФУ: {e!r}")
-
+                logger.warning(f"Авто-КФУ sync пропущен: {e}")
             await asyncio.sleep(24 * 3600)
 
     kfu_sync_task = asyncio.create_task(kfu_daily_sync())
@@ -590,14 +634,9 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     await engine.dispose()
-    logger.info("Приложение остановлено.")
 
 
-app = FastAPI(
-    title=f"Староста API - {GROUP_NAME}",
-    version="1.0.0",
-    lifespan=lifespan
-)
+app = FastAPI(title=f"Староста API - {GROUP_NAME}", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -609,34 +648,35 @@ app.add_middleware(
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 FRONTEND_INDEX = FRONTEND_DIST / "index.html"
-
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
-
 if (FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="frontend-assets")
-    logger.info(f"Frontend assets смонтированы из {FRONTEND_DIST / 'assets'}")
-else:
-    logger.warning(f"Frontend assets НЕ НАЙДЕНЫ: {FRONTEND_DIST / 'assets'} — сделайте npm run build в /frontend")
 
 
 # ==========================================
 # 7. PYDANTIC СХЕМЫ
 # ==========================================
-class UserResponse(BaseModel):
-    id: int
-    telegram_id: int
+class ProfileUpdateRequest(BaseModel):
     full_name: str
-    username: Optional[str]
-    role: str
-    notify_enabled: bool
+
+
+class BulkImportRequest(BaseModel):
+    lines: str
+
+
+class UserAdminUpdateRequest(BaseModel):
+    full_name: Optional[str] = None
+    is_blocked: Optional[bool] = None
+    deputy_hours: Optional[int] = None  # 0 = снять зама, >0 = назначить на N часов
+
+
+class ResolveAuthRequest(BaseModel):
+    action: str  # approve_link | approve_new | guest | block
+    target_user_id: Optional[int] = None
+    full_name: Optional[str] = None
 
 
 class SubjectCreate(BaseModel):
-    name: str
-
-
-class SubjectResponse(BaseModel):
-    id: int
     name: str
 
 
@@ -646,6 +686,7 @@ class ScheduleCreate(BaseModel):
     time_start: str
     time_end: str
     room: str
+    lesson_type: str = ""
     homework_text: Optional[str] = None
     notify: bool = False
 
@@ -656,6 +697,7 @@ class ScheduleUpdate(BaseModel):
     time_start: Optional[str] = None
     time_end: Optional[str] = None
     room: Optional[str] = None
+    lesson_type: Optional[str] = None
     homework_text: Optional[str] = None
     notify: bool = False
 
@@ -676,7 +718,7 @@ class AdminLoginRequest(BaseModel):
 
 
 # ==========================================
-# 8. API ЭНДПОИНТЫ
+# 8. API ЭНДПОИНТЫ (AUTH, ПРОФИЛЬ, ЗАЯВКИ)
 # ==========================================
 @app.get("/api/health")
 async def health_check():
@@ -693,81 +735,148 @@ async def get_config():
     }
 
 
+def serialize_user(u: User) -> Dict[str, Any]:
+    eff = get_effective_role(u)
+    return {
+        "id": u.id,
+        "telegram_id": u.telegram_id,
+        "full_name": u.full_name,
+        "username": u.username,
+        "role": u.role,
+        "effective_role": eff,
+        "notify_enabled": u.notify_enabled,
+        "profile_completed": bool(u.profile_completed),
+        "is_active": bool(u.is_active),
+        "is_guest": bool(u.is_guest),
+        "is_blocked": bool(u.is_blocked),
+        "deputy_until": u.deputy_until.isoformat() if u.deputy_until else None,
+    }
+
+
 @app.get("/api/auth/me")
 async def get_me(user: Optional[User] = Depends(get_current_user)):
     if not user:
         return {"authenticated": False, "user": None}
-    return {
-        "authenticated": True,
-        "user": {
-            "id": user.id,
-            "telegram_id": user.telegram_id,
-            "full_name": user.full_name,
-            "username": user.username,
-            "role": user.role,
-            "notify_enabled": user.notify_enabled,
-            "profile_completed": bool(getattr(user, "profile_completed", False))
-        }
-    }
-class ProfileUpdateRequest(BaseModel):
-    full_name: str
+    return {"authenticated": True, "user": serialize_user(user)}
 
 
 @app.post("/api/auth/set-profile")
 async def set_profile(
     payload: ProfileUpdateRequest,
+    background_tasks: BackgroundTasks,
     user: User = Depends(require_user),
     db: AsyncSession = Depends(get_db)
 ):
-    fio = " ".join(payload.full_name.strip().split())
-    if len(fio) < 3:
+    entered = " ".join(payload.full_name.strip().split())
+    if len(entered) < 2:
         raise HTTPException(status_code=400, detail="Введите корректное ФИО")
-    user.full_name = fio
+
+    # Если студент уже привязан к группе и просто редактирует имя в своём личном кабинете
+    if user.profile_completed and not user.is_guest:
+        user.full_name = entered
+        await db.commit()
+        await db.refresh(user)
+        return {"status": "matched", "user": serialize_user(user)}
+
+    # Ищем совпадение в предварительно загруженном списке группы
+    stmt = select(User).where(
+        User.is_guest == False,
+        User.is_blocked == False,
+        User.id != user.id
+    )
+    candidates = (await db.execute(stmt)).scalars().all()
+
+    best_candidate = None
+    best_score = 0.0
+    for cand in candidates:
+        # Проверяем совпадение только среди реальных/предсозданных студентов (или тех, у кого profile_completed=True)
+        if not cand.profile_completed:
+            continue
+        sc = match_fio_score(entered, cand.full_name)
+        if sc > best_score:
+            best_score = sc
+            best_candidate = cand
+
+    if best_candidate and best_score >= 0.75:
+        # Проверка анти-дубля: если это ФИО уже привязано к другому реальному Telegram ID
+        if best_candidate.telegram_id > 0 and best_candidate.telegram_id != user.telegram_id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"ФИО «{best_candidate.full_name}» уже занято другим аккаунтом (@{best_candidate.username or 'скрыт'}). Обратитесь к старосте."
+            )
+
+        # Связываем текущий Telegram-аккаунт с найденным профилем из списка группы
+        old_tg_id = user.telegram_id
+        old_username = user.username
+        old_notify = user.notify_enabled
+
+        if best_candidate.id != user.id:
+            await db.delete(user)
+            await db.flush()
+            best_candidate.telegram_id = old_tg_id
+            best_candidate.username = old_username
+            best_candidate.notify_enabled = old_notify
+
+        best_candidate.is_active = True
+        best_candidate.is_guest = False
+        best_candidate.profile_completed = True
+        await db.commit()
+        await db.refresh(best_candidate)
+        return {
+            "status": "matched",
+            "message": f"Вы авторизованы как {best_candidate.full_name}",
+            "user": serialize_user(best_candidate)
+        }
+
+    # Если совпадение не найдено — создаём заявку старосте (если ещё не создана pending)
+    existing_req = (await db.execute(
+        select(AuthRequest).where(
+            AuthRequest.telegram_id == user.telegram_id,
+            AuthRequest.status == "pending"
+        )
+    )).scalar_one_or_none()
+
+    if existing_req:
+        existing_req.entered_fio = entered
+        existing_req.username = user.username
+    else:
+        db.add(AuthRequest(
+            telegram_id=user.telegram_id,
+            username=user.username,
+            tg_name=user.full_name,
+            entered_fio=entered,
+            status="pending"
+        ))
+    await db.commit()
+
+    uname_str = f"@{user.username}" if user.username else f"ID {user.telegram_id}"
+    background_tasks.add_task(
+        notify_admins,
+        f"🔔 <b>Заявка на вход в группу ({GROUP_NAME})</b>\n"
+        f"Пользователь: {uname_str}\n"
+        f"Ввёл ФИО: <b>{entered}</b>\n\n"
+        f"Зайдите во вкладку «Заявки» в приложении, чтобы подтвердить или оставить в гостях."
+    )
+
+    return {
+        "status": "not_found",
+        "message": f"Вы не состоите в списке группы {GROUP_NAME}. Заявка отправлена старосте — пока вы можете зайти в режиме гостя."
+    }
+
+
+@app.post("/api/auth/enter-guest")
+async def enter_guest(
+    user: User = Depends(require_user),
+    db: AsyncSession = Depends(get_db)
+):
+    user.is_guest = True
     user.profile_completed = True
+    user.is_active = True
+    user.role = "student"
     await db.commit()
     await db.refresh(user)
-    return {"status": "ok", "full_name": user.full_name, "profile_completed": True}
+    return {"status": "ok", "user": serialize_user(user)}
 
-
-@app.post("/api/users/manual")
-async def add_manual_student(
-    payload: ProfileUpdateRequest,
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    fio = " ".join(payload.full_name.strip().split())
-    if len(fio) < 3:
-        raise HTTPException(status_code=400, detail="Введите ФИО студента")
-    synthetic_tg_id = -int(uuid.uuid4().int % 1_000_000_000)
-    new_user = User(
-        telegram_id=synthetic_tg_id,
-        full_name=fio,
-        username=None,
-        role="student",
-        notify_enabled=False,
-        profile_completed=True
-    )
-    db.add(new_user)
-    await db.commit()
-    await db.refresh(new_user)
-    return {"status": "ok", "id": new_user.id, "full_name": new_user.full_name}
-
-
-@app.delete("/api/users/{user_id}")
-async def delete_student(
-    user_id: int,
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    stmt = select(User).where(User.id == user_id)
-    target = (await db.execute(stmt)).scalar_one_or_none()
-    if not target:
-        raise HTTPException(status_code=404, detail="Студент не найден")
-    if target.id == admin.id:
-        raise HTTPException(status_code=400, detail="Нельзя удалить самого себя")
-    await db.delete(target)
-    await db.commit()
-    return {"status": "ok"}
 
 @app.post("/api/auth/admin-login")
 async def admin_login(
@@ -776,14 +885,14 @@ async def admin_login(
     db: AsyncSession = Depends(get_db)
 ):
     if payload.password.strip() != ADMIN_PASSWORD:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Неверный пароль старосты"
-        )
+        raise HTTPException(status_code=401, detail="Неверный пароль старосты")
     user.role = "admin"
+    user.is_guest = False
+    user.is_active = True
+    user.profile_completed = True
     await db.commit()
     await db.refresh(user)
-    return {"status": "ok", "role": "admin", "message": "Режим старосты успешно активирован"}
+    return {"status": "ok", "role": "admin", "user": serialize_user(user)}
 
 
 @app.post("/api/auth/admin-logout")
@@ -794,62 +903,221 @@ async def admin_logout(
     user.role = "student"
     await db.commit()
     await db.refresh(user)
-    return {"status": "ok", "role": "student", "message": "Режим старосты деактивирован"}
+    return {"status": "ok", "role": "student", "user": serialize_user(user)}
 
 
-@app.get("/api/users", response_model=List[UserResponse])
-async def list_users(db: AsyncSession = Depends(get_db)):
-    stmt = select(User).order_by(User.full_name.asc())
-    res = await db.execute(stmt)
-    return res.scalars().all()
+# --- УПРАВЛЕНИЕ СТУДЕНТАМИ, ЗАЯВКАМИ, ЧС, ЗАМОМ (СТАРОСТА) ---
+@app.get("/api/users")
+async def list_users(
+    include_blocked: bool = False,
+    admin: User = Depends(require_attendance_editor),
+    db: AsyncSession = Depends(get_db)
+):
+    stmt = select(User).where(User.is_guest == False)
+    if not include_blocked:
+        stmt = stmt.where(User.is_blocked == False)
+    stmt = stmt.order_by(User.full_name.asc())
+    users = (await db.execute(stmt)).scalars().all()
+    return [serialize_user(u) for u in users]
 
 
-@app.patch("/api/users/{user_id}/role")
-async def update_user_role(
-    user_id: int,
-    role: str = Query(..., pattern="^(admin|student)$"),
+@app.post("/api/users/manual")
+async def add_manual_student(
+    payload: ProfileUpdateRequest,
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(User).where(User.id == user_id)
-    res = await db.execute(stmt)
-    target = res.scalar_one_or_none()
-    if not target:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
-    target.role = role
+    fio = " ".join(payload.full_name.strip().split())
+    if len(fio) < 2:
+        raise HTTPException(status_code=400, detail="Введите ФИО студента")
+    synthetic_tg_id = -int(uuid.uuid4().int % 1_000_000_000)
+    new_user = User(
+        telegram_id=synthetic_tg_id,
+        full_name=fio,
+        role="student",
+        notify_enabled=False,
+        profile_completed=True,
+        is_active=False,
+        is_guest=False,
+        is_blocked=False
+    )
+    db.add(new_user)
     await db.commit()
-    return {"status": "ok", "user_id": user_id, "new_role": role}
+    await db.refresh(new_user)
+    return {"status": "ok", "user": serialize_user(new_user)}
+
+
+@app.post("/api/users/import")
+async def bulk_import_students(
+    payload: BulkImportRequest,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    lines = [" ".join(line.strip().split()) for line in payload.lines.splitlines() if line.strip()]
+    existing = {norm_fio(u.full_name) for u in (await db.execute(select(User))).scalars().all()}
+    added = 0
+    for fio in lines:
+        if len(fio) < 2 or norm_fio(fio) in existing:
+            continue
+        synthetic_tg_id = -int(uuid.uuid4().int % 1_000_000_000)
+        db.add(User(
+            telegram_id=synthetic_tg_id,
+            full_name=fio,
+            role="student",
+            notify_enabled=False,
+            profile_completed=True,
+            is_active=False,
+            is_guest=False,
+            is_blocked=False
+        ))
+        existing.add(norm_fio(fio))
+        added += 1
+    await db.commit()
+    return {"status": "ok", "added": added}
+
+
+@app.patch("/api/users/{user_id}")
+async def update_student_admin(
+    user_id: int,
+    payload: UserAdminUpdateRequest,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="Студент не найден")
+
+    if payload.full_name is not None and len(payload.full_name.strip()) >= 2:
+        target.full_name = " ".join(payload.full_name.strip().split())
+        target.profile_completed = True
+    if payload.is_blocked is not None:
+        if target.id == admin.id and payload.is_blocked:
+            raise HTTPException(status_code=400, detail="Нельзя заблокировать самого себя")
+        target.is_blocked = payload.is_blocked
+    if payload.deputy_hours is not None:
+        if payload.deputy_hours <= 0:
+            target.deputy_until = None
+        else:
+            target.deputy_until = datetime.utcnow() + timedelta(hours=payload.deputy_hours)
+
+    await db.commit()
+    await db.refresh(target)
+    return {"status": "ok", "user": serialize_user(target)}
+
+
+@app.delete("/api/users/{user_id}")
+async def delete_student(
+    user_id: int,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="Студент не найден")
+    if target.id == admin.id:
+        raise HTTPException(status_code=400, detail="Нельзя удалить самого себя")
+    await db.delete(target)
+    await db.commit()
+    return {"status": "ok"}
+
+
+@app.get("/api/auth-requests")
+async def list_auth_requests(
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    stmt = select(AuthRequest).where(AuthRequest.status == "pending").order_by(AuthRequest.created_at.desc())
+    reqs = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "telegram_id": r.telegram_id,
+            "username": r.username,
+            "tg_name": r.tg_name,
+            "entered_fio": r.entered_fio,
+            "status": r.status,
+            "created_at": r.created_at.isoformat()
+        }
+        for r in reqs
+    ]
+
+
+@app.post("/api/auth-requests/{req_id}/resolve")
+async def resolve_auth_request(
+    req_id: int,
+    payload: ResolveAuthRequest,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
+    req_obj = (await db.execute(select(AuthRequest).where(AuthRequest.id == req_id))).scalar_one_or_none()
+    if not req_obj:
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+
+    requester = (await db.execute(select(User).where(User.telegram_id == req_obj.telegram_id))).scalar_one_or_none()
+
+    if payload.action == "approve_link" and payload.target_user_id:
+        target = (await db.execute(select(User).where(User.id == payload.target_user_id))).scalar_one_or_none()
+        if not target:
+            raise HTTPException(status_code=404, detail="Профиль из списка не найден")
+        if requester and requester.id != target.id:
+            await db.delete(requester)
+            await db.flush()
+        target.telegram_id = req_obj.telegram_id
+        target.username = req_obj.username
+        target.is_active = True
+        target.is_guest = False
+        target.is_blocked = False
+        target.profile_completed = True
+        if payload.full_name and len(payload.full_name.strip()) >= 2:
+            target.full_name = " ".join(payload.full_name.strip().split())
+        req_obj.status = "approved"
+    elif payload.action == "approve_new":
+        fio = " ".join((payload.full_name or req_obj.entered_fio).strip().split())
+        if not requester:
+            requester = User(telegram_id=req_obj.telegram_id, full_name=fio, username=req_obj.username)
+            db.add(requester)
+        requester.full_name = fio
+        requester.is_active = True
+        requester.is_guest = False
+        requester.is_blocked = False
+        requester.profile_completed = True
+        req_obj.status = "approved"
+    elif payload.action == "guest":
+        if requester:
+            requester.is_guest = True
+            requester.profile_completed = True
+            requester.is_active = True
+        req_obj.status = "guest"
+    elif payload.action == "block":
+        if requester:
+            requester.is_blocked = True
+        req_obj.status = "blocked"
+    else:
+        raise HTTPException(status_code=400, detail="Неизвестное действие")
+
+    await db.commit()
+    return {"status": "ok"}
 
 
 @app.patch("/api/users/toggle-notify")
-async def toggle_my_notify(
-    user: User = Depends(require_user),
-    db: AsyncSession = Depends(get_db)
-):
+async def toggle_my_notify(user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
     user.notify_enabled = not user.notify_enabled
     await db.commit()
     return {"notify_enabled": user.notify_enabled}
 
 
 # --- ПРЕДМЕТЫ ---
-@app.get("/api/subjects", response_model=List[SubjectResponse])
+@app.get("/api/subjects")
 async def list_subjects(db: AsyncSession = Depends(get_db)):
-    stmt = select(Subject).order_by(Subject.name.asc())
-    res = await db.execute(stmt)
-    return res.scalars().all()
+    return (await db.execute(select(Subject).order_by(Subject.name.asc()))).scalars().all()
 
 
-@app.post("/api/subjects", response_model=SubjectResponse)
-async def create_subject(
-    payload: SubjectCreate,
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db)
-):
+@app.post("/api/subjects")
+async def create_subject(payload: SubjectCreate, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Название не может быть пустым")
-    stmt = select(Subject).where(Subject.name == name)
-    exists = (await db.execute(stmt)).scalar_one_or_none()
+    exists = (await db.execute(select(Subject).where(Subject.name == name))).scalar_one_or_none()
     if exists:
         return exists
     subject = Subject(name=name)
@@ -862,33 +1130,28 @@ async def create_subject(
 # --- РАСПИСАНИЕ И ДЗ ---
 @app.get("/api/schedule")
 async def get_schedule(
-    date_val: Optional[str] = Query(None, alias="date", description="YYYY-MM-DD"),
+    date_val: Optional[str] = Query(None, alias="date"),
     user: Optional[User] = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     target_date = date_val or date.today().isoformat()
-
     stmt = (
         select(Schedule, Subject.name.label("subject_name"))
         .join(Subject, Schedule.subject_id == Subject.id)
         .where(Schedule.date == target_date)
         .order_by(Schedule.time_start.asc())
     )
-    res = await db.execute(stmt)
-    rows = res.all()
+    rows = (await db.execute(stmt)).all()
 
     items = []
     for sched, subj_name in rows:
         my_status = None
-        if user:
-            att_stmt = select(Attendance.status).where(
-                Attendance.schedule_id == sched.id,
-                Attendance.user_id == user.id
-            )
-            my_status = (await db.execute(att_stmt)).scalar_one_or_none()
+        if user and not user.is_guest:
+            my_status = (await db.execute(
+                select(Attendance.status).where(Attendance.schedule_id == sched.id, Attendance.user_id == user.id)
+            )).scalar_one_or_none()
 
-        mat_count_stmt = select(func.count(Material.id)).where(Material.schedule_id == sched.id)
-        mat_count = (await db.execute(mat_count_stmt)).scalar_one()
+        mat_count = (await db.execute(select(func.count(Material.id)).where(Material.schedule_id == sched.id))).scalar_one()
 
         items.append({
             "id": sched.id,
@@ -898,6 +1161,7 @@ async def get_schedule(
             "time_start": sched.time_start,
             "time_end": sched.time_end,
             "room": sched.room,
+            "lesson_type": sched.lesson_type or "",
             "homework_text": sched.homework_text,
             "my_status": my_status or "unknown",
             "materials_count": mat_count
@@ -913,8 +1177,7 @@ async def create_schedule(
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(Subject).where(Subject.id == payload.subject_id)
-    subject = (await db.execute(stmt)).scalar_one_or_none()
+    subject = (await db.execute(select(Subject).where(Subject.id == payload.subject_id))).scalar_one_or_none()
     if not subject:
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
@@ -924,6 +1187,7 @@ async def create_schedule(
         time_start=payload.time_start,
         time_end=payload.time_end,
         room=payload.room,
+        lesson_type=payload.lesson_type,
         homework_text=payload.homework_text
     )
     db.add(schedule)
@@ -933,9 +1197,8 @@ async def create_schedule(
     if payload.notify:
         msg = (
             f"📅 <b>Новая пара в расписании ({GROUP_NAME})!</b>\n\n"
-            f"📚 <b>Предмет:</b> {subject.name}\n"
-            f"🗓 <b>Дата:</b> {payload.date}\n"
-            f"⏰ <b>Время:</b> {payload.time_start} - {payload.time_end}\n"
+            f"📚 <b>Предмет:</b> {subject.name} {f'[{payload.lesson_type}]' if payload.lesson_type else ''}\n"
+            f"🗓 <b>Дата:</b> {payload.date} ({payload.time_start} - {payload.time_end})\n"
             f"🚪 <b>Аудитория:</b> {payload.room}\n"
             f"📝 <b>ДЗ:</b> {payload.homework_text or 'Не задано'}"
         )
@@ -952,36 +1215,25 @@ async def update_schedule(
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(Schedule).where(Schedule.id == schedule_id)
-    schedule = (await db.execute(stmt)).scalar_one_or_none()
+    schedule = (await db.execute(select(Schedule).where(Schedule.id == schedule_id))).scalar_one_or_none()
     if not schedule:
         raise HTTPException(status_code=404, detail="Пара не найдена")
 
-    if payload.subject_id is not None:
-        schedule.subject_id = payload.subject_id
-    if payload.date is not None:
-        schedule.date = payload.date
-    if payload.time_start is not None:
-        schedule.time_start = payload.time_start
-    if payload.time_end is not None:
-        schedule.time_end = payload.time_end
-    if payload.room is not None:
-        schedule.room = payload.room
-    if payload.homework_text is not None:
-        schedule.homework_text = payload.homework_text
+    for field in ("subject_id", "date", "time_start", "time_end", "room", "lesson_type", "homework_text"):
+        val = getattr(payload, field)
+        if val is not None:
+            setattr(schedule, field, val)
 
     await db.commit()
     await db.refresh(schedule)
 
-    sub_stmt = select(Subject.name).where(Subject.id == schedule.subject_id)
-    subject_name = (await db.execute(sub_stmt)).scalar_one_or_none() or "Предмет"
+    subject_name = (await db.execute(select(Subject.name).where(Subject.id == schedule.subject_id))).scalar_one_or_none() or "Предмет"
 
     if payload.notify:
         msg = (
             f"📢 <b>Изменение в расписании ({GROUP_NAME})!</b>\n\n"
             f"📚 <b>Предмет:</b> {subject_name}\n"
-            f"🗓 <b>Дата:</b> {schedule.date}\n"
-            f"⏰ <b>Время:</b> {schedule.time_start} - {schedule.time_end}\n"
+            f"🗓 <b>Дата:</b> {schedule.date} ({schedule.time_start} - {schedule.time_end})\n"
             f"🚪 <b>Аудитория:</b> {schedule.room}\n"
             f"📝 <b>ДЗ:</b> {schedule.homework_text or 'Не задано'}"
         )
@@ -991,146 +1243,166 @@ async def update_schedule(
 
 
 @app.delete("/api/schedule/{schedule_id}")
-async def delete_schedule(
-    schedule_id: int,
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    stmt = delete(Schedule).where(Schedule.id == schedule_id)
-    await db.execute(stmt)
+async def delete_schedule(schedule_id: int, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    await db.execute(delete(Schedule).where(Schedule.id == schedule_id))
     await db.commit()
     return {"status": "ok"}
 
 
 @app.post("/api/schedule/sync-kfu")
-async def sync_schedule_from_kfu(
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db)
-):
-    logger.info(f"Запуск синхронизации расписания КФУ пользователем {admin.full_name}")
+async def sync_schedule_from_kfu(admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     try:
-        result = await run_kfu_sync(db)
+        return await run_kfu_sync(db)
     except Exception as e:
-        logger.error(f"Ошибка загрузки КФУ: {e}")
         raise HTTPException(status_code=502, detail=f"Не удалось загрузить расписание с cfuv.ru: {e}")
 
-    if bot and admin.telegram_id:
-        try:
-            await bot.send_message(
-                chat_id=admin.telegram_id,
-                text=(
-                    f"✅ Расписание обновлено с cfuv.ru!\n"
-                    f"📚 Добавлено пар: {result['added']}\n"
-                    f"🔄 Обновлено пар: {result['updated']}\n"
-                    f"📖 Новых предметов: {result['subjects_added']}\n"
-                    f"📅 На {result['weeks_ahead']} недель вперёд"
-                )
-            )
-        except Exception:
-            pass
 
-    return result
-
-
-# --- ПОСЕЩАЕМОСТЬ ---
+# --- ПОСЕЩАЕМОСТЬ И ЛИЧНЫЙ АУДИТ СТУДЕНТА ---
 @app.post("/api/attendance/quick")
 async def quick_attendance(
     payload: QuickAttendanceRequest,
-    user: User = Depends(require_user),
+    user: User = Depends(require_member),
     db: AsyncSession = Depends(get_db)
 ):
-    allowed_statuses = {"present", "late", "absent", "excused", "unknown"}
-    if payload.status not in allowed_statuses:
+    if payload.status not in {"present", "late", "absent", "excused", "unknown"}:
         raise HTTPException(status_code=400, detail="Недопустимый статус")
 
-    stmt = select(Schedule).where(Schedule.id == payload.schedule_id)
-    sched = (await db.execute(stmt)).scalar_one_or_none()
+    sched = (await db.execute(select(Schedule).where(Schedule.id == payload.schedule_id))).scalar_one_or_none()
     if not sched:
         raise HTTPException(status_code=404, detail="Пара не найдена")
 
-    att_stmt = select(Attendance).where(
-        Attendance.schedule_id == payload.schedule_id,
-        Attendance.user_id == user.id
-    )
-    att = (await db.execute(att_stmt)).scalar_one_or_none()
+    att = (await db.execute(
+        select(Attendance).where(Attendance.schedule_id == payload.schedule_id, Attendance.user_id == user.id)
+    )).scalar_one_or_none()
 
     if not att:
-        att = Attendance(
-            schedule_id=payload.schedule_id,
-            user_id=user.id,
-            status=payload.status
-        )
-        db.add(att)
+        db.add(Attendance(schedule_id=payload.schedule_id, user_id=user.id, status=payload.status))
     else:
         att.status = payload.status
-
     await db.commit()
     return {"status": "ok", "attendance_status": payload.status}
 
 
-@app.get("/api/attendance/journal")
-async def get_journal(
-    schedule_id: Optional[int] = Query(None),
-    date_val: Optional[str] = Query(None, alias="date"),
-    user: User = Depends(require_user),
-    db: AsyncSession = Depends(get_db)
-):
-    users_stmt = select(User).order_by(User.full_name.asc())
-    students = (await db.execute(users_stmt)).scalars().all()
-
-    if schedule_id:
-        sched_stmt = (
-            select(Schedule, Subject.name.label("subject_name"))
-            .join(Subject, Schedule.subject_id == Subject.id)
-            .where(Schedule.id == schedule_id)
-        )
-        sched_row = (await db.execute(sched_stmt)).first()
-        if not sched_row:
-            raise HTTPException(status_code=404, detail="Пара не найдена")
-        sched, subj_name = sched_row
-
-        att_stmt = select(Attendance).where(Attendance.schedule_id == schedule_id)
-        atts = {a.user_id: a.status for a in (await db.execute(att_stmt)).scalars().all()}
-
-        items = [
-            {
-                "user_id": s.id,
-                "full_name": s.full_name,
-                "role": s.role,
-                "status": atts.get(s.id, "unknown")
-            }
-            for s in students
-        ]
-
+@app.get("/api/attendance/my-audit")
+async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
+    """Личный расширенный аудит посещаемости студента (диаграммы, предметы, стрик)"""
+    if user.is_guest:
         return {
-            "schedule": {
-                "id": sched.id,
-                "subject_name": subj_name,
-                "date": sched.date,
-                "time_start": sched.time_start,
-                "time_end": sched.time_end,
-                "room": sched.room
-            },
-            "students": items
+            "is_guest": True,
+            "summary": {"present": 0, "late": 0, "absent": 0, "excused": 0, "total": 0, "percent": 0.0, "streak": 0},
+            "by_subject": [],
+            "recent": []
         }
 
+    stmt = (
+        select(Attendance, Schedule, Subject.name.label("subject_name"))
+        .join(Schedule, Attendance.schedule_id == Schedule.id)
+        .join(Subject, Schedule.subject_id == Subject.id)
+        .where(Attendance.user_id == user.id)
+        .order_by(Schedule.date.desc(), Schedule.time_start.desc())
+    )
+    rows = (await db.execute(stmt)).all()
+
+    p_cnt = l_cnt = a_cnt = e_cnt = 0
+    subj_map: Dict[str, Dict[str, Any]] = {}
+    recent = []
+
+    for att, sched, subj_name in rows:
+        st = att.status
+        if st == "unknown":
+            continue
+        if st == "present":
+            p_cnt += 1
+        elif st == "late":
+            l_cnt += 1
+        elif st == "absent":
+            a_cnt += 1
+        elif st == "excused":
+            e_cnt += 1
+
+        if subj_name not in subj_map:
+            subj_map[subj_name] = {"subject": subj_name, "present": 0, "late": 0, "absent": 0, "excused": 0, "total": 0}
+        subj_map[subj_name][st] = subj_map[subj_name].get(st, 0) + 1
+        subj_map[subj_name]["total"] += 1
+
+        if len(recent) < 15:
+            recent.append({
+                "date": sched.date,
+                "time_start": sched.time_start,
+                "subject": subj_name,
+                "lesson_type": sched.lesson_type or "",
+                "status": st
+            })
+
+    total = p_cnt + l_cnt + a_cnt + e_cnt
+    percent = round(((p_cnt + l_cnt) / total) * 100, 1) if total > 0 else 0.0
+
+    # Серия без прогулов (streak) с самых последних отмеченных пар
+    streak = 0
+    for att, _, _ in rows:
+        if att.status in ("present", "late"):
+            streak += 1
+        elif att.status == "absent":
+            break
+
+    by_subject = []
+    for item in subj_map.values():
+        t = item["total"]
+        item["percent"] = round(((item["present"] + item["late"]) / t) * 100, 1) if t > 0 else 0.0
+        by_subject.append(item)
+    by_subject.sort(key=lambda x: (-x["percent"], -x["total"]))
+
+    best_subject = by_subject[0]["subject"] if by_subject else None
+    risk_subject = sorted(by_subject, key=lambda x: (-x["absent"], x["percent"]))[0]["subject"] if by_subject and any(x["absent"] > 0 for x in by_subject) else None
+
+    return {
+        "is_guest": False,
+        "summary": {
+            "present": p_cnt,
+            "late": l_cnt,
+            "absent": a_cnt,
+            "excused": e_cnt,
+            "total": total,
+            "percent": percent,
+            "streak": streak,
+            "best_subject": best_subject,
+            "risk_subject": risk_subject
+        },
+        "by_subject": by_subject,
+        "recent": recent
+    }
+
+
+@app.get("/api/attendance/journal")
+async def get_journal(
+    date_val: Optional[str] = Query(None, alias="date"),
+    editor: User = Depends(require_attendance_editor),
+    db: AsyncSession = Depends(get_db)
+):
+    """Журнал всей группы (доступен ТОЛЬКО старосте и временному заму)"""
+    students = (await db.execute(
+        select(User).where(User.is_guest == False, User.is_blocked == False).order_by(User.full_name.asc())
+    )).scalars().all()
+
     target_date = date_val or date.today().isoformat()
-    schedules_stmt = (
+    scheds = (await db.execute(
         select(Schedule, Subject.name.label("subject_name"))
         .join(Subject, Schedule.subject_id == Subject.id)
         .where(Schedule.date == target_date)
         .order_by(Schedule.time_start.asc())
-    )
-    scheds = (await db.execute(schedules_stmt)).all()
+    )).all()
 
     result_pairs = []
     for sched, subj_name in scheds:
-        att_stmt = select(Attendance).where(Attendance.schedule_id == sched.id)
-        atts = {a.user_id: a.status for a in (await db.execute(att_stmt)).scalars().all()}
+        atts = {a.user_id: a.status for a in (await db.execute(select(Attendance).where(Attendance.schedule_id == sched.id))).scalars().all()}
         student_list = [
             {
                 "user_id": s.id,
                 "full_name": s.full_name,
+                "username": s.username,
+                "is_active": s.is_active,
+                "effective_role": get_effective_role(s),
+                "deputy_until": s.deputy_until.isoformat() if s.deputy_until else None,
                 "status": atts.get(s.id, "unknown")
             }
             for s in students
@@ -1138,6 +1410,7 @@ async def get_journal(
         result_pairs.append({
             "schedule_id": sched.id,
             "subject_name": subj_name,
+            "lesson_type": sched.lesson_type or "",
             "time_start": sched.time_start,
             "time_end": sched.time_end,
             "room": sched.room,
@@ -1150,63 +1423,53 @@ async def get_journal(
 @app.put("/api/attendance/journal")
 async def update_journal(
     items: List[BulkAttendanceItem],
-    admin: User = Depends(require_admin),
+    editor: User = Depends(require_attendance_editor),
     db: AsyncSession = Depends(get_db)
 ):
     for item in items:
-        att_stmt = select(Attendance).where(
-            Attendance.schedule_id == item.schedule_id,
-            Attendance.user_id == item.user_id
-        )
-        att = (await db.execute(att_stmt)).scalar_one_or_none()
+        att = (await db.execute(
+            select(Attendance).where(Attendance.schedule_id == item.schedule_id, Attendance.user_id == item.user_id)
+        )).scalar_one_or_none()
         if not att:
-            db.add(Attendance(
-                schedule_id=item.schedule_id,
-                user_id=item.user_id,
-                status=item.status
-            ))
+            db.add(Attendance(schedule_id=item.schedule_id, user_id=item.user_id, status=item.status))
         else:
             att.status = item.status
-
     await db.commit()
     return {"status": "ok", "updated_count": len(items)}
 
 
 @app.get("/api/attendance/stats")
 async def get_attendance_stats(
-    threshold: int = Query(5, description="Порог пропущенных пар для тревожного флага"),
+    threshold: int = Query(5),
+    editor: User = Depends(require_attendance_editor),
     db: AsyncSession = Depends(get_db)
 ):
-    users_stmt = select(User).order_by(User.full_name.asc())
-    users = (await db.execute(users_stmt)).scalars().all()
-
+    users = (await db.execute(
+        select(User).where(User.is_guest == False, User.is_blocked == False).order_by(User.full_name.asc())
+    )).scalars().all()
     total_pairs_count = (await db.execute(select(func.count(Schedule.id)))).scalar_one()
 
     stats_list = []
     for u in users:
-        atts_stmt = select(Attendance.status).where(Attendance.user_id == u.id)
-        statuses = (await db.execute(atts_stmt)).scalars().all()
-
+        statuses = (await db.execute(select(Attendance.status).where(Attendance.user_id == u.id))).scalars().all()
         present_cnt = statuses.count("present")
         late_cnt = statuses.count("late")
         absent_cnt = statuses.count("absent")
         excused_cnt = statuses.count("excused")
-        marked_total = len(statuses)
-
-        attendance_percent = 0.0
-        if marked_total > 0:
-            attendance_percent = round(((present_cnt + late_cnt) / marked_total) * 100, 1)
+        marked_total = len([s for s in statuses if s != "unknown"])
+        pct = round(((present_cnt + late_cnt) / marked_total) * 100, 1) if marked_total > 0 else 0.0
 
         stats_list.append({
             "user_id": u.id,
             "full_name": u.full_name,
             "role": u.role,
+            "is_active": u.is_active,
             "present_count": present_cnt,
             "late_count": late_cnt,
             "absent_count": absent_cnt,
             "excused_count": excused_cnt,
             "marked_pairs": marked_total,
-            "attendance_percent": attendance_percent,
+            "attendance_percent": pct,
             "is_risk": absent_cnt >= threshold,
             "threshold": threshold
         })
@@ -1222,9 +1485,9 @@ async def get_attendance_stats(
 
 @app.get("/api/attendance/export")
 async def export_attendance_excel(
-    date_from: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    date_to: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    admin: User = Depends(require_admin),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    admin: User = Depends(require_attendance_editor),
     db: AsyncSession = Depends(get_db)
 ):
     wb = openpyxl.Workbook()
@@ -1235,49 +1498,33 @@ async def export_attendance_excel(
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     header_fill = PatternFill(start_color="2F5597", end_color="2F5597", fill_type="solid")
     sub_header_fill = PatternFill(start_color="41719C", end_color="41719C", fill_type="solid")
-
     green_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
     red_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
     yellow_fill = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")
     blue_fill = PatternFill(start_color="BDD7EE", end_color="BDD7EE", fill_type="solid")
-
     thin_border = Border(
-        left=Side(style='thin', color='D9D9D9'),
-        right=Side(style='thin', color='D9D9D9'),
-        top=Side(style='thin', color='D9D9D9'),
-        bottom=Side(style='thin', color='D9D9D9')
+        left=Side(style='thin', color='D9D9D9'), right=Side(style='thin', color='D9D9D9'),
+        top=Side(style='thin', color='D9D9D9'), bottom=Side(style='thin', color='D9D9D9')
     )
 
     ws.merge_cells("A1:G1")
     ws["A1"] = f"Журнал посещаемости группы {GROUP_NAME}"
     ws["A1"].font = title_font
-    ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+    ws["A2"] = f"Сформирован: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
 
-    now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
-    ws["A2"] = f"Сформирован: {now_str}"
-    ws["A2"].font = Font(name="Calibri", size=10, italic=True)
-
-    sched_query = (
-        select(Schedule, Subject.name.label("subject_name"))
-        .join(Subject, Schedule.subject_id == Subject.id)
-    )
+    sched_query = select(Schedule, Subject.name.label("subject_name")).join(Subject, Schedule.subject_id == Subject.id)
     if date_from:
         sched_query = sched_query.where(Schedule.date >= date_from)
     if date_to:
         sched_query = sched_query.where(Schedule.date <= date_to)
-    sched_query = sched_query.order_by(Schedule.date.asc(), Schedule.time_start.asc())
-
-    schedules_data = (await db.execute(sched_query)).all()
-    students = (await db.execute(select(User).order_by(User.full_name.asc()))).scalars().all()
+    schedules_data = (await db.execute(sched_query.order_by(Schedule.date.asc(), Schedule.time_start.asc()))).all()
+    students = (await db.execute(select(User).where(User.is_guest == False, User.is_blocked == False).order_by(User.full_name.asc()))).scalars().all()
 
     start_row = 4
     ws.cell(row=start_row, column=1, value="№").font = header_font
     ws.cell(row=start_row, column=1).fill = header_fill
-    ws.cell(row=start_row, column=1).alignment = Alignment(horizontal="center", vertical="center")
-
     ws.cell(row=start_row, column=2, value="ФИО Студента").font = header_font
     ws.cell(row=start_row, column=2).fill = header_fill
-    ws.cell(row=start_row, column=2).alignment = Alignment(horizontal="left", vertical="center")
 
     col_idx = 3
     pair_cols = {}
@@ -1291,83 +1538,54 @@ async def export_attendance_excel(
         pair_cols[sched.id] = col_idx
         col_idx += 1
 
-    summary_headers = ["Присутствовал", "Опоздал", "Пропущено", "Уважительная", "% Посещ."]
-    for h in summary_headers:
-        cell = ws.cell(row=start_row, column=col_idx, value=h)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for h in ["Присутствовал", "Опоздал", "Пропущено", "Уважительная", "% Посещ."]:
+        c = ws.cell(row=start_row, column=col_idx, value=h)
+        c.font = header_font
+        c.fill = header_fill
         col_idx += 1
 
     curr_row = start_row + 1
     for idx, student in enumerate(students, start=1):
         ws.cell(row=curr_row, column=1, value=idx).alignment = Alignment(horizontal="center")
-        ws.cell(row=curr_row, column=2, value=student.full_name).alignment = Alignment(horizontal="left")
-
-        att_stmt = select(Attendance).where(Attendance.user_id == student.id)
-        atts = {a.schedule_id: a.status for a in (await db.execute(att_stmt)).scalars().all()}
-
-        p_cnt, l_cnt, a_cnt, e_cnt = 0, 0, 0, 0
+        ws.cell(row=curr_row, column=2, value=student.full_name)
+        atts = {a.schedule_id: a.status for a in (await db.execute(select(Attendance).where(Attendance.user_id == student.id))).scalars().all()}
+        p_cnt = l_cnt = a_cnt = e_cnt = 0
 
         for sched, _ in schedules_data:
-            c_idx = pair_cols[sched.id]
-            cell = ws.cell(row=curr_row, column=c_idx)
+            cell = ws.cell(row=curr_row, column=pair_cols[sched.id])
             cell.alignment = Alignment(horizontal="center", vertical="center")
             st = atts.get(sched.id, "unknown")
-
             if st == "present":
-                cell.value = "П"
-                cell.fill = green_fill
+                cell.value, cell.fill = "П", green_fill
                 p_cnt += 1
             elif st == "late":
-                cell.value = "О"
-                cell.fill = yellow_fill
+                cell.value, cell.fill = "О", yellow_fill
                 l_cnt += 1
             elif st == "absent":
-                cell.value = "Н"
-                cell.fill = red_fill
+                cell.value, cell.fill = "Н", red_fill
                 a_cnt += 1
             elif st == "excused":
-                cell.value = "У"
-                cell.fill = blue_fill
+                cell.value, cell.fill = "У", blue_fill
                 e_cnt += 1
             else:
                 cell.value = "-"
 
         total_marked = p_cnt + l_cnt + a_cnt + e_cnt
         pct = round(((p_cnt + l_cnt) / total_marked * 100), 1) if total_marked > 0 else 0.0
-
         sum_col = len(schedules_data) + 3
-        ws.cell(row=curr_row, column=sum_col, value=p_cnt).alignment = Alignment(horizontal="center")
-        ws.cell(row=curr_row, column=sum_col + 1, value=l_cnt).alignment = Alignment(horizontal="center")
-        ws.cell(row=curr_row, column=sum_col + 2, value=a_cnt).alignment = Alignment(horizontal="center")
-        ws.cell(row=curr_row, column=sum_col + 3, value=e_cnt).alignment = Alignment(horizontal="center")
-        ws.cell(row=curr_row, column=sum_col + 4, value=f"{pct}%").alignment = Alignment(horizontal="center")
-
+        for offset, val in enumerate([p_cnt, l_cnt, a_cnt, e_cnt, f"{pct}%"]):
+            ws.cell(row=curr_row, column=sum_col + offset, value=val).alignment = Alignment(horizontal="center")
         for c in range(1, sum_col + 5):
             ws.cell(row=curr_row, column=c).border = thin_border
-
         curr_row += 1
 
-    for col in ws.columns:
-        max_len = 0
-        col_letter = get_column_letter(col[0].column)
-        for cell in col:
-            val_str = str(cell.value or "")
-            if "\n" in val_str:
-                lines = val_str.split("\n")
-                max_len = max(max_len, max(len(line) for line in lines))
-            else:
-                max_len = max(max_len, len(val_str))
-        ws.column_dimensions[col_letter].width = max(max_len + 3, 10)
     ws.column_dimensions["A"].width = 5
-    ws.column_dimensions["B"].width = 28
+    ws.column_dimensions["B"].width = 30
     ws.row_dimensions[start_row].height = 42
 
     output = io.BytesIO()
     wb.save(output)
     output.seek(0)
-
     filename = f"attendance_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
     return StreamingResponse(
         output,
@@ -1376,13 +1594,8 @@ async def export_attendance_excel(
     )
 
 
-# --- УЧЕБНЫЕ МАТЕРИАЛЫ ---
+# --- БАЗА ЗНАНИЙ (В ТОМ ЧИСЛЕ МУЛЬТИЗАГРУЗКА) ---
 VALID_CATEGORIES = ["Конспект", "Методичка", "ДЗ", "Шпаргалка", "Другое"]
-
-
-@app.get("/api/materials/categories")
-async def get_material_categories():
-    return VALID_CATEGORIES
 
 
 @app.get("/api/materials")
@@ -1404,10 +1617,7 @@ async def list_materials(
     if category:
         stmt = stmt.where(Material.category == category)
 
-    stmt = stmt.order_by(Material.created_at.desc())
-    res = await db.execute(stmt)
-    rows = res.all()
-
+    rows = (await db.execute(stmt.order_by(Material.created_at.desc()))).all()
     return [
         {
             "id": mat.id,
@@ -1424,12 +1634,12 @@ async def list_materials(
     ]
 
 
-@app.post("/api/materials/upload")
-async def upload_material(
+@app.post("/api/materials/upload-batch")
+async def upload_materials_batch(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    title: str = Form(...),
-    category: str = Form(...),
+    files: List[UploadFile] = File(...),
+    title_prefix: str = Form(""),
+    category: str = Form("Конспект"),
     subject_id: int = Form(...),
     schedule_id: Optional[int] = Form(None),
     notify: bool = Form(False),
@@ -1438,107 +1648,71 @@ async def upload_material(
 ):
     if category not in VALID_CATEGORIES:
         category = "Другое"
-
-    sub_stmt = select(Subject).where(Subject.id == subject_id)
-    subject = (await db.execute(sub_stmt)).scalar_one_or_none()
+    subject = (await db.execute(select(Subject).where(Subject.id == subject_id))).scalar_one_or_none()
     if not subject:
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
-    safe_filename = f"{uuid.uuid4().hex[:10]}_{file.filename}"
-    disk_path = UPLOAD_DIR / safe_filename
+    uploaded_titles = []
+    for file in files:
+        safe_filename = f"{uuid.uuid4().hex[:10]}_{file.filename}"
+        disk_path = UPLOAD_DIR / safe_filename
+        contents = await file.read()
+        with open(disk_path, "wb") as f:
+            f.write(contents)
 
-    contents = await file.read()
-    with open(disk_path, "wb") as f:
-        f.write(contents)
+        clean_title = f"{title_prefix.strip()} — {file.filename}" if title_prefix.strip() and len(files) > 1 else (title_prefix.strip() or file.filename)
+        db.add(Material(
+            subject_id=subject_id,
+            schedule_id=schedule_id,
+            category=category,
+            title=clean_title,
+            file_path=f"/uploads/{safe_filename}",
+            uploaded_by=user.id,
+            created_at=datetime.utcnow()
+        ))
+        uploaded_titles.append(clean_title)
 
-    public_url = f"/uploads/{safe_filename}"
-
-    material = Material(
-        subject_id=subject_id,
-        schedule_id=schedule_id,
-        category=category,
-        title=title.strip() or file.filename,
-        file_path=public_url,
-        uploaded_by=user.id,
-        created_at=datetime.utcnow()
-    )
-    db.add(material)
     await db.commit()
-    await db.refresh(material)
 
-    if notify:
-        schedule_info = ""
-        if schedule_id:
-            sched_stmt = select(Schedule).where(Schedule.id == schedule_id)
-            sched = (await db.execute(sched_stmt)).scalar_one_or_none()
-            if sched:
-                schedule_info = f"к паре {sched.date} ({sched.time_start})"
-
+    if notify and uploaded_titles:
+        files_text = "\n".join(f"• {t}" for t in uploaded_titles[:10])
+        if len(uploaded_titles) > 10:
+            files_text += f"\n...и ещё {len(uploaded_titles) - 10} шт."
         msg = (
-            f"📁 <b>Новый учебный материал ({GROUP_NAME})!</b>\n\n"
+            f"📁 <b>Новые материалы ({GROUP_NAME})!</b>\n\n"
             f"📚 <b>Предмет:</b> {subject.name}\n"
             f"🏷 <b>Категория:</b> {category}\n"
-            f"📄 <b>Название:</b> {material.title}\n"
-            f"👤 <b>Загрузил:</b> {user.full_name}\n"
+            f"📄 <b>Файлы ({len(uploaded_titles)} шт.):</b>\n{files_text}\n\n"
+            f"Доступно в приложении в разделе «База знаний» 📱"
         )
-        if schedule_info:
-            msg += f"🕒 <b>Привязка:</b> {schedule_info}\n"
-        msg += f"\nМатериал доступен для скачивания в приложении 📱"
-
         background_tasks.add_task(broadcast_notification, msg)
 
-    return {
-        "status": "ok",
-        "material_id": material.id,
-        "file_url": public_url,
-        "title": material.title
-    }
+    return {"status": "ok", "count": len(uploaded_titles), "titles": uploaded_titles}
 
 
 @app.delete("/api/materials/{material_id}")
-async def delete_material(
-    material_id: int,
-    user: User = Depends(require_user),
-    db: AsyncSession = Depends(get_db)
-):
-    stmt = select(Material).where(Material.id == material_id)
-    mat = (await db.execute(stmt)).scalar_one_or_none()
+async def delete_material(material_id: int, user: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    mat = (await db.execute(select(Material).where(Material.id == material_id))).scalar_one_or_none()
     if not mat:
         raise HTTPException(status_code=404, detail="Материал не найден")
-
-    if user.role != "admin" and mat.uploaded_by != user.id:
-        raise HTTPException(status_code=403, detail="Нет прав на удаление этого файла")
-
     try:
-        fname = Path(mat.file_path).name
-        target = UPLOAD_DIR / fname
+        target = UPLOAD_DIR / Path(mat.file_path).name
         if target.exists():
             target.unlink()
-    except Exception as e:
-        logger.warning(f"Не удалось удалить файл с диска: {e}")
-
+    except Exception:
+        pass
     await db.delete(mat)
     await db.commit()
     return {"status": "ok"}
 
 
 # ==========================================
-# 9. SPA FALLBACK + ТОЧКА ВХОДА
+# 9. SPA FALLBACK И ЗАПУСК
 # ==========================================
 @app.get("/favicon.svg", include_in_schema=False)
 async def favicon():
     f = FRONTEND_DIST / "favicon.svg"
-    if f.exists():
-        return FileResponse(str(f), media_type="image/svg+xml")
-    return JSONResponse({"error": "not found"}, status_code=404)
-
-
-@app.get("/icons.svg", include_in_schema=False)
-async def icons_svg():
-    f = FRONTEND_DIST / "icons.svg"
-    if f.exists():
-        return FileResponse(str(f), media_type="image/svg+xml")
-    return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(str(f), media_type="image/svg+xml") if f.exists() else JSONResponse({"error": "not found"}, status_code=404)
 
 
 @app.get("/{full_path:path}", include_in_schema=False)
@@ -1547,17 +1721,9 @@ async def spa_fallback(full_path: str):
         raise HTTPException(status_code=404, detail="Not found")
     if FRONTEND_INDEX.exists():
         return FileResponse(str(FRONTEND_INDEX), media_type="text/html")
-    return HTMLResponse(
-        content="<h1>Frontend не собран: выполните cd frontend && npm run build</h1>",
-        status_code=503
-    )
+    return HTMLResponse(content="<h1>Frontend не собран</h1>", status_code=503)
 
 
 if __name__ == "__main__":
     import uvicorn
-    print("=" * 60)
-    print(f"🚀 Запуск сервера «Староста» для группы: {GROUP_NAME}")
-    print(f"📡 API & Web: http://{HOST}:{PORT}")
-    print(f"📖 Swagger Docs: http://localhost:{PORT}/docs")
-    print("=" * 60)
     uvicorn.run(app, host=HOST, port=PORT)
