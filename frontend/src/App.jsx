@@ -1198,7 +1198,22 @@ const currentPairInfo = useMemo(() => {
                   </div>
                   <div className="flex items-center justify-between pt-2 border-t border-white/5 text-[11px] text-slate-400">
                     <span>Загрузил: {mat.uploaded_by}</span>
-                    <a href={mat.file_url} target="_blank" rel="noreferrer" className="px-3 py-1 rounded-xl bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> Открыть</a>
+                    <a href={mat.file_url} target="_blank" rel="noreferrer" className="px-3 py-1 rounded-xl bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> Открыть</a> <div className="flex items-center gap-1.5">
+                   <button
+                     onClick={async () => {
+                       try {
+                         await api.sendMaterialToTg(mat.id);
+                         showToast('📩 Файл отправлен вам в Telegram!', 'success');
+                       } catch (err) {
+                         showToast(err.message || 'Ошибка отправки', 'error');
+                       }
+                     }}
+                     className="px-2.5 py-1 rounded-xl bg-emerald-600/25 text-emerald-300 border border-emerald-500/40 font-bold flex items-center gap-1"
+                   >
+                     📩 В ТГ
+                   </button>
+                   <a href={mat.file_url} target="_blank" rel="noreferrer" className="px-3 py-1 rounded-xl bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> Открыть</a>
+                 </div>
                   </div>
                 </div>
               )) : <div className="text-center py-10 text-slate-400 glass-panel rounded-2xl p-6 text-sm">Материалы не найдены</div>}

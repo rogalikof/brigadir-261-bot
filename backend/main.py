@@ -27,6 +27,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "12345").strip()
 GROUP_NAME = os.getenv("GROUP_NAME", "С(ПГС)-б-о 261 АСиА").strip()
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://example.com").strip()
+STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip()
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 
@@ -66,7 +67,7 @@ from pydantic import BaseModel
 
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo, BufferedInputFile
 from aiogram.client.session.aiohttp import AiohttpSession
 
 import openpyxl
@@ -149,6 +150,7 @@ class Material(Base):
     file_data = Column(LargeBinary, nullable=True)
     mime_type = Column(String(120), nullable=True)
     original_name = Column(String(255), nullable=True)
+    telegram_file_id = Column(String(255), nullable=True)
     uploaded_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     subject = relationship("Subject", back_populates="materials")
@@ -176,24 +178,19 @@ def clean_fio_line(line: str) -> str:
 
 def match_fio_score(entered: str, candidate: str) -> float:
     e_norm, c_norm = norm_fio(entered), norm_fio(candidate)
-    if not e_norm or not c_norm:
-        return 0.0
-    if e_norm == c_norm:
-        return 1.0
+    if not e_norm or not c_norm: return 0.0
+    if e_norm == c_norm: return 1.0
     e_tokens, c_tokens = e_norm.split(), c_norm.split()
     if len(e_tokens) <= len(c_tokens):
         matched_scores, used = [], set()
         for et in e_tokens:
             best, best_idx = 0.0, -1
             for idx, ct in enumerate(c_tokens):
-                if idx in used:
-                    continue
+                if idx in used: continue
                 sc = 1.0 if ct == et else (0.92 if len(et) >= 3 and ct.startswith(et) else SequenceMatcher(None, et, ct).ratio())
-                if sc > best:
-                    best, best_idx = sc, idx
+                if sc > best: best, best_idx = sc, idx
             if best_idx >= 0 and best >= 0.76:
-                used.add(best_idx)
-                matched_scores.append(best)
+                used.add(best_idx); matched_scores.append(best)
         if len(matched_scores) == len(e_tokens):
             return sum(matched_scores) / len(matched_scores)
     return SequenceMatcher(None, e_norm, c_norm).ratio()
@@ -208,22 +205,18 @@ def get_effective_role(user: User) -> str:
 
 
 def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict[str, Any]]:
-    if not init_data or not bot_token:
-        return None
+    if not init_data or not bot_token: return None
     try:
         parsed = dict(parse_qsl(init_data, keep_blank_values=True))
         received_hash = parsed.pop("hash", None)
-        if not received_hash:
-            return None
+        if not received_hash: return None
         data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
         secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
         calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calculated_hash, received_hash):
-            return None
+        if not hmac.compare_digest(calculated_hash, received_hash): return None
         user_raw = parsed.get("user")
         return json.loads(user_raw) if user_raw else parsed
-    except Exception:
-        return None
+    except Exception: return None
 
 
 async def get_current_user(
@@ -236,40 +229,24 @@ async def get_current_user(
         user_info = validate_telegram_init_data(x_telegram_init_data, BOT_TOKEN)
         if user_info and "id" in user_info:
             telegram_id = user_info["id"]
-            first_name = user_info.get("first_name", "")
-            last_name = user_info.get("last_name", "")
-            username = user_info.get("username")
+            first_name, last_name, username = user_info.get("first_name", ""), user_info.get("last_name", ""), user_info.get("username")
     elif x_dev_telegram_id:
         telegram_id, first_name, last_name = x_dev_telegram_id, "Студент", "Тест"
     else:
         telegram_id, first_name, last_name = 100000002, "Алексей", "Петров"
 
-    if not telegram_id:
-        return None
-
+    if not telegram_id: return None
     user = (await db.execute(select(User).where(User.telegram_id == telegram_id))).scalar_one_or_none()
     full_name = f"{first_name} {last_name}".strip() or f"User_{telegram_id}"
 
     if not user:
-        user = User(
-            telegram_id=telegram_id, full_name=full_name, username=username,
-            role="student", notify_enabled=True, profile_completed=False,
-            is_active=True, is_guest=False, is_blocked=False
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
+        user = User(telegram_id=telegram_id, full_name=full_name, username=username, role="student", notify_enabled=True, profile_completed=False, is_active=True)
+        db.add(user); await db.commit(); await db.refresh(user)
     else:
         changed = False
-        if username and user.username != username:
-            user.username = username
-            changed = True
-        if not user.is_active:
-            user.is_active = True
-            changed = True
-        if changed:
-            await db.commit()
-            await db.refresh(user)
+        if username and user.username != username: user.username = username; changed = True
+        if not user.is_active: user.is_active = True; changed = True
+        if changed: await db.commit(); await db.refresh(user)
     return user
 
 
@@ -290,8 +267,7 @@ async def require_admin(user: User = Depends(require_user)) -> User:
 
 
 async def require_attendance_editor(user: User = Depends(require_user)) -> User:
-    if get_effective_role(user) not in ("admin", "deputy"):
-        raise HTTPException(status_code=403, detail="Доступно только старосте или его заму")
+    if get_effective_role(user) not in ("admin", "deputy"): raise HTTPException(status_code=403, detail="Доступно только старосте или его заму")
     return user
 
 
@@ -320,10 +296,8 @@ async def handle_start(message: types.Message):
         if not user:
             session.add(User(telegram_id=tg_user.id, full_name=display_name, username=tg_user.username, role="student", notify_enabled=True, profile_completed=False, is_active=True))
         else:
-            user.username = tg_user.username
-            user.is_active = True
-            if not user.profile_completed:
-                user.full_name = display_name
+            user.username, user.is_active = tg_user.username, True
+            if not user.profile_completed: user.full_name = display_name
         await session.commit()
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -338,22 +312,17 @@ async def handle_toggle_callback(callback: types.CallbackQuery):
     async with async_session() as session:
         user = (await session.execute(select(User).where(User.telegram_id == callback.from_user.id))).scalar_one_or_none()
         if user:
-            user.notify_enabled = not user.notify_enabled
-            await session.commit()
+            user.notify_enabled = not user.notify_enabled; await session.commit()
             await callback.answer(f"Уведомления {'включены 🔔' if user.notify_enabled else 'отключены 🔕'}", show_alert=True)
-        else:
-            await callback.answer("Сначала напишите /start", show_alert=True)
+        else: await callback.answer("Сначала напишите /start", show_alert=True)
 
 
 @dp.message(Command("notify"))
 async def handle_notify_toggle(message: types.Message):
     async with async_session() as session:
         user = (await session.execute(select(User).where(User.telegram_id == message.from_user.id))).scalar_one_or_none()
-        if not user:
-            await message.answer("Сначала запусти /start.")
-            return
-        user.notify_enabled = not user.notify_enabled
-        await session.commit()
+        if not user: await message.answer("Сначала запусти /start."); return
+        user.notify_enabled = not user.notify_enabled; await session.commit()
         await message.answer(f"Уведомления {'включены 🔔' if user.notify_enabled else 'выключены 🔕'}.")
 
 
@@ -363,9 +332,7 @@ async def broadcast_notification(text_msg: str):
         async with async_session() as session:
             ids = (await session.execute(select(User.telegram_id).where(User.notify_enabled == True, User.is_blocked == False, User.is_guest == False, User.telegram_id > 0))).scalars().all()
         for tg_id in ids:
-            try:
-                await bot.send_message(chat_id=tg_id, text=text_msg, parse_mode="HTML")
-                await asyncio.sleep(0.05)
+            try: await bot.send_message(chat_id=tg_id, text=text_msg, parse_mode="HTML"); await asyncio.sleep(0.05)
             except Exception: pass
     except Exception: pass
 
@@ -392,20 +359,14 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
         subject_name = lesson["subject"].strip()
         if not subject_name: continue
         if subject_name not in subj_cache:
-            ns = Subject(name=subject_name)
-            db.add(ns)
-            await db.flush()
-            subj_cache[subject_name] = ns.id
-            subjects_added += 1
+            ns = Subject(name=subject_name); db.add(ns); await db.flush(); subj_cache[subject_name] = ns.id; subjects_added += 1
         subject_id = subj_cache[subject_name]
         existing = (await db.execute(select(Schedule).where(Schedule.subject_id == subject_id, Schedule.date == lesson["date"], Schedule.time_start == lesson["time_start"]))).scalar_one_or_none()
         l_type = lesson.get("lesson_type", "")
         if existing:
-            existing.time_end, existing.room, existing.lesson_type = lesson["time_end"], lesson["room"], l_type
-            updated += 1
+            existing.time_end, existing.room, existing.lesson_type = lesson["time_end"], lesson["room"], l_type; updated += 1
         else:
-            db.add(Schedule(subject_id=subject_id, date=lesson["date"], time_start=lesson["time_start"], time_end=lesson["time_end"], room=lesson["room"], lesson_type=l_type))
-            added += 1
+            db.add(Schedule(subject_id=subject_id, date=lesson["date"], time_start=lesson["time_start"], time_end=lesson["time_end"], room=lesson["room"], lesson_type=l_type)); added += 1
     await db.commit()
     return {"status": "ok", "added": added, "updated": updated, "total": len(lessons), "subjects_added": subjects_added, "weeks_ahead": WEEKS_AHEAD, "group_code": GROUP_CODE, "updated_at": kfu_data["updated_at"]}
 
@@ -425,6 +386,7 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE materials ADD COLUMN IF NOT EXISTS file_data BYTEA NULL",
             "ALTER TABLE materials ADD COLUMN IF NOT EXISTS mime_type VARCHAR(120) NULL",
             "ALTER TABLE materials ADD COLUMN IF NOT EXISTS original_name VARCHAR(255) NULL",
+            "ALTER TABLE materials ADD COLUMN IF NOT EXISTS telegram_file_id VARCHAR(255) NULL",
         ]
         for sql_stmt in migrations:
             try: await conn.execute(text(sql_stmt))
@@ -456,8 +418,7 @@ async def lifespan(app: FastAPI):
 
     kfu_sync_task = asyncio.create_task(kfu_daily_sync())
     yield
-    stop_polling_event.set()
-    kfu_sync_task.cancel()
+    stop_polling_event.set(); kfu_sync_task.cancel()
     if bot_task:
         bot_task.cancel()
         try: await bot_task
@@ -468,7 +429,7 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title=f"Староста API - {GROUP_NAME}", version="2.3.0", lifespan=lifespan)
+app = FastAPI(title=f"Староста API - {GROUP_NAME}", version="2.4.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
@@ -480,25 +441,13 @@ if (FRONTEND_DIST / "assets").exists():
 
 class ProfileUpdateRequest(BaseModel): full_name: str
 class BulkImportRequest(BaseModel): lines: str
-class UserAdminUpdateRequest(BaseModel):
-    full_name: Optional[str] = None
-    is_blocked: Optional[bool] = None
-    deputy_hours: Optional[int] = None
-class ResolveAuthRequest(BaseModel):
-    action: str
-    target_user_id: Optional[int] = None
-    full_name: Optional[str] = None
+class UserAdminUpdateRequest(BaseModel): full_name: Optional[str] = None; is_blocked: Optional[bool] = None; deputy_hours: Optional[int] = None
+class ResolveAuthRequest(BaseModel): action: str; target_user_id: Optional[int] = None; full_name: Optional[str] = None
 class SubjectCreate(BaseModel): name: str
-class ScheduleCreate(BaseModel):
-    subject_id: int; date: str; time_start: str; time_end: str; room: str
-    lesson_type: str = ""; homework_text: Optional[str] = None; notify: bool = False
-class ScheduleUpdate(BaseModel):
-    subject_id: Optional[int] = None; date: Optional[str] = None; time_start: Optional[str] = None
-    time_end: Optional[str] = None; room: Optional[str] = None; lesson_type: Optional[str] = None
-    homework_text: Optional[str] = None; notify: bool = False
+class ScheduleCreate(BaseModel): subject_id: int; date: str; time_start: str; time_end: str; room: str; lesson_type: str = ""; homework_text: Optional[str] = None; notify: bool = False
+class ScheduleUpdate(BaseModel): subject_id: Optional[int] = None; date: Optional[str] = None; time_start: Optional[str] = None; time_end: Optional[str] = None; room: Optional[str] = None; lesson_type: Optional[str] = None; homework_text: Optional[str] = None; notify: bool = False
 class QuickAttendanceRequest(BaseModel): schedule_id: int; status: str
-class BulkAttendanceItem(BaseModel):
-    schedule_id: int; user_id: int; status: str; is_locked: Optional[bool] = None
+class BulkAttendanceItem(BaseModel): schedule_id: int; user_id: int; status: str; is_locked: Optional[bool] = None
 class AdminLoginRequest(BaseModel): password: str
 
 
@@ -521,8 +470,7 @@ async def get_config(): return {"group_name": GROUP_NAME, "webapp_url": WEBAPP_U
 
 
 @app.get("/api/auth/me")
-async def get_me(user: Optional[User] = Depends(get_current_user)):
-    return {"authenticated": bool(user), "user": serialize_user(user) if user else None}
+async def get_me(user: Optional[User] = Depends(get_current_user)): return {"authenticated": bool(user), "user": serialize_user(user) if user else None}
 
 
 @app.post("/api/auth/set-profile")
@@ -530,17 +478,14 @@ async def set_profile(payload: ProfileUpdateRequest, background_tasks: Backgroun
     entered = clean_fio_line(payload.full_name)
     if len(entered) < 2: raise HTTPException(status_code=400, detail="Введите корректное ФИО")
     if user.profile_completed and not user.is_guest:
-        user.full_name = entered
-        await db.commit(); await db.refresh(user)
+        user.full_name = entered; await db.commit(); await db.refresh(user)
         return {"status": "matched", "user": serialize_user(user)}
-
     candidates = (await db.execute(select(User).where(User.is_guest == False, User.is_blocked == False, User.id != user.id))).scalars().all()
     best_candidate, best_score = None, 0.0
     for cand in candidates:
         if not cand.profile_completed: continue
         sc = match_fio_score(entered, cand.full_name)
         if sc > best_score: best_score, best_candidate = sc, cand
-
     if best_candidate and best_score >= 0.75:
         if best_candidate.telegram_id > 0 and best_candidate.telegram_id != user.telegram_id:
             raise HTTPException(status_code=409, detail=f"ФИО «{best_candidate.full_name}» уже занято другим аккаунтом.")
@@ -578,8 +523,7 @@ async def admin_login(payload: AdminLoginRequest, user: User = Depends(require_u
 
 @app.post("/api/auth/admin-logout")
 async def admin_logout(user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
-    user.role = "student"
-    await db.commit(); await db.refresh(user)
+    user.role = "student"; await db.commit(); await db.refresh(user)
     return {"status": "ok", "role": "student", "user": serialize_user(user)}
 
 
@@ -657,9 +601,7 @@ async def resolve_auth_request(req_id: int, payload: ResolveAuthRequest, admin: 
         req_obj.status = "approved"
     elif payload.action == "approve_new":
         fio = clean_fio_line(payload.full_name or req_obj.entered_fio)
-        if not requester:
-            requester = User(telegram_id=req_obj.telegram_id, full_name=fio, username=req_obj.username)
-            db.add(requester)
+        if not requester: requester = User(telegram_id=req_obj.telegram_id, full_name=fio, username=req_obj.username); db.add(requester)
         requester.full_name, requester.is_active, requester.is_guest, requester.is_blocked, requester.profile_completed = fio, True, False, False, True
         req_obj.status = "approved"
     elif payload.action == "guest":
@@ -674,14 +616,12 @@ async def resolve_auth_request(req_id: int, payload: ResolveAuthRequest, admin: 
 
 @app.patch("/api/users/toggle-notify")
 async def toggle_my_notify(user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
-    user.notify_enabled = not user.notify_enabled
-    await db.commit()
+    user.notify_enabled = not user.notify_enabled; await db.commit()
     return {"notify_enabled": user.notify_enabled}
 
 
 @app.get("/api/subjects")
-async def list_subjects(db: AsyncSession = Depends(get_db)):
-    return (await db.execute(select(Subject).order_by(Subject.name.asc()))).scalars().all()
+async def list_subjects(db: AsyncSession = Depends(get_db)): return (await db.execute(select(Subject).order_by(Subject.name.asc()))).scalars().all()
 
 
 @app.post("/api/subjects")
@@ -764,8 +704,7 @@ async def quick_attendance(payload: QuickAttendanceRequest, user: User = Depends
 @app.get("/api/attendance/my-audit")
 async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
     all_rows = (await db.execute(select(Attendance.user_id, Attendance.status, Subject.name.label("subject_name")).join(Schedule, Attendance.schedule_id == Schedule.id).join(Subject, Schedule.subject_id == Subject.id))).all()
-    user_pcts: Dict[int, List[int]] = {}
-    grp_subj: Dict[str, Dict[str, int]] = {}
+    user_pcts, grp_subj = {}, {}
     for uid, st, sname in all_rows:
         if st == "unknown": continue
         if uid not in user_pcts: user_pcts[uid] = [0, 0]
@@ -774,7 +713,6 @@ async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = De
         if sname not in grp_subj: grp_subj[sname] = {"ok": 0, "total": 0}
         grp_subj[sname]["total"] += 1
         if st in ("present", "late"): grp_subj[sname]["ok"] += 1
-
     all_pcts = [round((v[0] / v[1]) * 100, 1) for v in user_pcts.values() if v[1] > 0]
     group_avg_percent = round(sum(all_pcts) / len(all_pcts), 1) if all_pcts else 0.0
     buckets = [0, 0, 0, 0]
@@ -784,14 +722,12 @@ async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = De
         elif p < 75: buckets[2] += 1
         else: buckets[3] += 1
     group_by_subject = sorted([{"subject": k, "percent": round((v["ok"] / v["total"]) * 100, 1), "total": v["total"]} for k, v in grp_subj.items() if v["total"] > 0], key=lambda x: -x["percent"])
-
     if user.is_guest:
         return {"is_guest": True, "summary": {"present": 0, "late": 0, "absent": 0, "excused": 0, "total": 0, "percent": 0.0, "streak": 0, "streak_days": 0, "group_avg_percent": group_avg_percent, "better_than_percent": 0}, "by_subject": [], "by_weekday": [], "group_by_subject": group_by_subject, "distribution_buckets": buckets, "recent": []}
 
     rows = (await db.execute(select(Attendance, Schedule, Subject.name.label("subject_name")).join(Schedule, Attendance.schedule_id == Schedule.id).join(Subject, Schedule.subject_id == Subject.id).where(Attendance.user_id == user.id).order_by(Schedule.date.desc(), Schedule.time_start.desc()))).all()
     p_cnt = l_cnt = a_cnt = e_cnt = 0
-    subj_map: Dict[str, Dict[str, Any]] = {}
-    weekday_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
+    subj_map, weekday_names = {}, ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
     weekday_map = {i: {"day": weekday_names[i], "present": 0, "absent": 0, "total": 0} for i in range(6)}
     recent = []
     for att, sched, subj_name in rows:
@@ -821,26 +757,9 @@ async def get_my_audit(user: User = Depends(require_user), db: AsyncSession = De
         if att.status in ("present", "late"): streak += 1; streak_dates.add(sched.date)
         elif att.status == "absent": break
     streak_days = len(streak_dates)
-
-    by_subject = []
-    for item in subj_map.values():
-        t = item["total"]
-        item["percent"] = round(((item["present"] + item["late"]) / t) * 100, 1) if t > 0 else 0.0
-        by_subject.append(item)
-    by_subject.sort(key=lambda x: (-x["percent"], -x["total"]))
+    by_subject = sorted([{**item, "percent": round(((item["present"] + item["late"]) / item["total"]) * 100, 1) if item["total"] > 0 else 0.0} for item in subj_map.values()], key=lambda x: (-x["percent"], -x["total"]))
     by_weekday = [{**weekday_map[i], "percent": round((weekday_map[i]["present"] / weekday_map[i]["total"]) * 100) if weekday_map[i]["total"] > 0 else 0} for i in range(6)]
-
-    return {
-        "is_guest": False,
-        "summary": {
-            "present": p_cnt, "late": l_cnt, "absent": a_cnt, "excused": e_cnt,
-            "total": total, "percent": percent, "streak": streak, "streak_days": streak_days,
-            "group_avg_percent": group_avg_percent, "better_than_percent": better_than,
-            "best_subject": by_subject[0]["subject"] if by_subject else None,
-            "risk_subject": sorted(by_subject, key=lambda x: (-x["absent"], x["percent"]))[0]["subject"] if by_subject and any(x["absent"] > 0 for x in by_subject) else None
-        },
-        "by_subject": by_subject, "by_weekday": by_weekday, "group_by_subject": group_by_subject, "distribution_buckets": buckets, "recent": recent
-    }
+    return {"is_guest": False, "summary": {"present": p_cnt, "late": l_cnt, "absent": a_cnt, "excused": e_cnt, "total": total, "percent": percent, "streak": streak, "streak_days": streak_days, "group_avg_percent": group_avg_percent, "better_than_percent": better_than, "best_subject": by_subject[0]["subject"] if by_subject else None, "risk_subject": sorted(by_subject, key=lambda x: (-x["absent"], x["percent"]))[0]["subject"] if by_subject and any(x["absent"] > 0 for x in by_subject) else None}, "by_subject": by_subject, "by_weekday": by_weekday, "group_by_subject": group_by_subject, "distribution_buckets": buckets, "recent": recent}
 
 
 @app.get("/api/attendance/journal")
@@ -851,11 +770,7 @@ async def get_journal(date_val: Optional[str] = Query(None, alias="date"), edito
     result_pairs = []
     for sched, subj_name in scheds:
         atts = {a.user_id: a for a in (await db.execute(select(Attendance).where(Attendance.schedule_id == sched.id))).scalars().all()}
-        student_list = [{
-            "user_id": s.id, "full_name": s.full_name, "username": s.username, "is_active": s.is_active,
-            "effective_role": get_effective_role(s), "deputy_until": s.deputy_until.isoformat() if s.deputy_until else None,
-            "status": atts[s.id].status if s.id in atts else "unknown", "is_locked": bool(atts[s.id].is_locked) if s.id in atts else False
-        } for s in students]
+        student_list = [{"user_id": s.id, "full_name": s.full_name, "username": s.username, "is_active": s.is_active, "effective_role": get_effective_role(s), "deputy_until": s.deputy_until.isoformat() if s.deputy_until else None, "status": atts[s.id].status if s.id in atts else "unknown", "is_locked": bool(atts[s.id].is_locked) if s.id in atts else False} for s in students]
         result_pairs.append({"schedule_id": sched.id, "subject_name": subj_name, "lesson_type": sched.lesson_type or "", "time_start": sched.time_start, "time_end": sched.time_end, "room": sched.room, "students": student_list})
     return {"date": target_date, "pairs": result_pairs}
 
@@ -941,7 +856,7 @@ async def list_materials(subject_id: Optional[int] = None, category: Optional[st
         {
             "id": m.id, "subject_id": m.subject_id, "subject_name": sn, "schedule_id": m.schedule_id,
             "category": m.category, "title": m.title, "file_url": f"/api/materials/{m.id}/download",
-            "uploaded_by": an or "Неизвестно", "created_at": m.created_at.isoformat()
+            "has_tg": bool(m.telegram_file_id), "uploaded_by": an or "Неизвестно", "created_at": m.created_at.isoformat()
         }
         for m, sn, an in rows
     ]
@@ -954,10 +869,38 @@ async def download_material(material_id: int, db: AsyncSession = Depends(get_db)
     fname = mat.original_name or mat.title or "file"
     if mat.file_data:
         return StreamingResponse(io.BytesIO(mat.file_data), media_type=mat.mime_type or "application/octet-stream", headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(fname)}"})
+    if mat.telegram_file_id and bot:
+        try:
+            tg_file = await bot.get_file(mat.telegram_file_id)
+            buf = io.BytesIO()
+            await bot.download_file(tg_file.file_path, destination=buf)
+            buf.seek(0)
+            return StreamingResponse(buf, media_type=mat.mime_type or "application/octet-stream", headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(fname)}"})
+        except Exception:
+            return HTMLResponse("<h3>Файл больше 20 МБ — нажмите кнопку «📩 В ТГ», чтобы бот прислал его мгновенно в личку!</h3>", status_code=413)
     disk_target = UPLOAD_DIR / Path(mat.file_path).name
     if disk_target.exists():
         return FileResponse(str(disk_target), media_type=mat.mime_type or "application/octet-stream", filename=fname)
-    return HTMLResponse("<h3>Файл был загружен до обновления облачного хранилища — пожалуйста, перезалейте его.</h3>", status_code=404)
+    return HTMLResponse("<h3>Файл не найден. Попробуйте нажать «📩 В ТГ» или перезалейте.</h3>", status_code=404)
+
+
+@app.post("/api/materials/{material_id}/send-to-tg")
+async def send_material_to_tg(material_id: int, user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
+    if not bot or user.telegram_id <= 0:
+        raise HTTPException(status_code=400, detail="Доступно только внутри Telegram")
+    mat = (await db.execute(select(Material).where(Material.id == material_id))).scalar_one_or_none()
+    if not mat: raise HTTPException(status_code=404, detail="Файл не найден")
+    if mat.telegram_file_id:
+        await bot.send_document(chat_id=user.telegram_id, document=mat.telegram_file_id, caption=f"📄 <b>{mat.title}</b> ({mat.category})", parse_mode="HTML")
+        return {"status": "ok"}
+    if mat.file_data:
+        fname = mat.original_name or mat.title or "file"
+        sent = await bot.send_document(chat_id=user.telegram_id, document=BufferedInputFile(mat.file_data, filename=fname), caption=f"📄 <b>{mat.title}</b> ({mat.category})", parse_mode="HTML")
+        if sent.document:
+            mat.telegram_file_id = sent.document.file_id
+            await db.commit()
+        return {"status": "ok"}
+    raise HTTPException(status_code=404, detail="Файл отсутствует в облаке")
 
 
 @app.post("/api/materials/upload-batch")
@@ -977,15 +920,34 @@ async def upload_materials_batch(
     if not subject: raise HTTPException(status_code=404, detail="Предмет не найден")
 
     titles = []
+    storage_target = STORAGE_CHAT_ID or (user.telegram_id if user.telegram_id > 0 else None)
+
     for f_up in files:
         raw_bytes = await f_up.read()
-        if len(raw_bytes) > 20 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail=f"Файл {f_up.filename} больше 20 МБ")
+        if len(raw_bytes) > 48 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"Файл {f_up.filename} больше 48 МБ (лимит Telegram)")
         t = f"{title_prefix.strip()} — {f_up.filename}" if title_prefix.strip() and len(files) > 1 else (title_prefix.strip() or f_up.filename)
+        tg_file_id = None
+        if bot and storage_target:
+            try:
+                sent = await bot.send_document(
+                    chat_id=storage_target,
+                    document=BufferedInputFile(raw_bytes, filename=f_up.filename),
+                    caption=f"🗄 {subject.name} | {category} | {t}",
+                    disable_notification=True
+                )
+                if sent.document:
+                    tg_file_id = sent.document.file_id
+            except Exception as e:
+                logger.warning(f"Не удалось сохранить в TG: {e}")
+
+        # В БД кладем байты только если не ушло в TG (до 10 МБ), чтобы база оставалась лёгкой!
+        db_bytes = None if tg_file_id else (raw_bytes if len(raw_bytes) <= 10 * 1024 * 1024 else None)
         db.add(Material(
             subject_id=subject_id, schedule_id=schedule_id, category=category,
             title=t, file_path=f"/uploads/{f_up.filename}",
-            file_data=raw_bytes, mime_type=f_up.content_type or "application/octet-stream",
+            file_data=db_bytes, telegram_file_id=tg_file_id,
+            mime_type=f_up.content_type or "application/octet-stream",
             original_name=f_up.filename, uploaded_by=user.id
         ))
         titles.append(t)
@@ -1001,10 +963,6 @@ async def upload_materials_batch(
 async def delete_material(material_id: int, user: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     mat = (await db.execute(select(Material).where(Material.id == material_id))).scalar_one_or_none()
     if not mat: raise HTTPException(status_code=404, detail="Не найден")
-    try:
-        t = UPLOAD_DIR / Path(mat.file_path).name
-        if t.exists(): t.unlink()
-    except Exception: pass
     await db.delete(mat); await db.commit()
     return {"status": "ok"}
 
@@ -1017,10 +975,8 @@ async def favicon():
 
 @app.get("/{full_path:path}", include_in_schema=False)
 async def spa_fallback(full_path: str):
-    if full_path.startswith("api/") or full_path.startswith("uploads/"):
-        raise HTTPException(status_code=404, detail="Not found")
-    if FRONTEND_INDEX.exists():
-        return FileResponse(str(FRONTEND_INDEX), media_type="text/html")
+    if full_path.startswith("api/") or full_path.startswith("uploads/"): raise HTTPException(status_code=404, detail="Not found")
+    if FRONTEND_INDEX.exists(): return FileResponse(str(FRONTEND_INDEX), media_type="text/html")
     return HTMLResponse(content="<h1>Frontend не собран</h1>", status_code=503)
 
 

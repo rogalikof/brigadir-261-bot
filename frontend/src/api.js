@@ -148,6 +148,7 @@ export const api = {
   },
 
   getMaterials: () => request('/api/materials'),
+  sendMaterialToTg: (id) => request(`/api/materials/${id}/send-to-tg`, { method: 'POST' }),
   uploadMaterialsBatch: async (formData) => {
     const res = await fetch('/api/materials/upload-batch', {
       method: 'POST',
