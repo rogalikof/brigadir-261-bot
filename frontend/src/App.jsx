@@ -74,7 +74,34 @@ function LessonTypeBadge({ type }) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('home'); // home | journal | schedule | knowledge | profile
+  const [activeTab, setActiveTab] = useState('home');
+  const TAB_ORDER = ['home', 'journal', 'schedule', 'knowledge', 'profile'];
+const [tabDir, setTabDir] = useState('right');
+const [touchStart, setTouchStart] = useState(null);
+
+const switchTab = (nextTab) => {
+  if (nextTab === activeTab) return;
+  const curIdx = TAB_ORDER.indexOf(activeTab);
+  const nextIdx = TAB_ORDER.indexOf(nextTab);
+  setTabDir(nextIdx >= curIdx ? 'right' : 'left');
+  setActiveTab(nextTab);
+};
+
+const handleTouchStart = (e) => {
+  if (e.touches.length !== 1) return;
+  setTouchStart({ x: e.touches[0].clientX, y: e.touches[0].clientY });
+};
+
+const handleTouchEnd = (e) => {
+  if (!touchStart || e.changedTouches.length !== 1) return;
+  const dx = e.changedTouches[0].clientX - touchStart.x;
+  const dy = e.changedTouches[0].clientY - touchStart.y;
+  setTouchStart(null);
+  if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+  const curIdx = TAB_ORDER.indexOf(activeTab);
+  if (dx < 0 && curIdx < TAB_ORDER.length - 1) switchTab(TAB_ORDER[curIdx + 1]);
+  if (dx > 0 && curIdx > 0) switchTab(TAB_ORDER[curIdx - 1]);
+}; // home | journal | schedule | knowledge | profile
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState(null);
@@ -775,7 +802,12 @@ const currentPairInfo = useMemo(() => {
         </div>
       </header>
 
-      <main className="flex-1 px-4 pt-4 space-y-5 max-w-lg mx-auto w-full">
+      <main
+  onTouchStart={handleTouchStart}
+  onTouchEnd={handleTouchEnd}
+  className="flex-1 px-4 pt-4 space-y-5 max-w-lg mx-auto w-full overflow-x-hidden"
+>
+  <div key={activeTab} className={`space-y-5 ${tabDir === 'right' ? 'animate-slide-right' : 'animate-slide-left'}`}>
         {/* ================= 1. ГЛАВНАЯ ================= */}
         {activeTab === 'home' && (
           <div className="space-y-5 animate-fadeIn">
@@ -1241,29 +1273,38 @@ const currentPairInfo = useMemo(() => {
 
             {renderAuditSection()}
           </div>
-        )}
+        )} </div> 
       </main>
 
       {/* Нижняя навигация: 5 вкладок */}
       <nav className="liquid-nav fixed bottom-0 left-0 right-0 z-40 bg-slate-950/90 backdrop-blur-xl border-t border-white/10 px-2 py-2 transition-all duration-300">
-        <div className="max-w-lg mx-auto grid grid-cols-5 gap-1">
-          {[
-            { id: 'home', label: 'Главная', icon: LayoutDashboard },
-            { id: 'journal', label: canEditAttendance ? 'Журнал' : 'Аудит', icon: canEditAttendance ? ClipboardList : BarChart3 },
-            { id: 'schedule', label: 'Пары', icon: Calendar },
-            { id: 'knowledge', label: 'Файлы', icon: FolderGit2 },
-            { id: 'profile', label: 'Профиль', icon: User }
-          ].map(tab => {
-            const Icon = tab.icon;
-            return (
-              <button key={tab.id} onClick={() => setActiveTab(tab.id)} className={`flex flex-col items-center py-1.5 rounded-xl ${activeTab === tab.id ? 'text-indigo-400 font-bold' : 'text-slate-400'}`}>
-                <Icon className="w-5 h-5 mb-0.5" />
-                <span className="text-[10px]">{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+     <div className="max-w-lg mx-auto grid grid-cols-5 liquid-droplet-track">
+       <div
+         className="liquid-droplet"
+         style={{ transform: `translateX(${Math.max(0, TAB_ORDER.indexOf(activeTab)) * 100}%)` }}
+       />
+       {[
+         { id: 'home', label: 'Главная', icon: LayoutDashboard },
+         { id: 'journal', label: canEditAttendance ? 'Журнал' : 'Аудит', icon: canEditAttendance ? ClipboardList : BarChart3 },
+         { id: 'schedule', label: 'Пары', icon: Calendar },
+         { id: 'knowledge', label: 'Файлы', icon: FolderGit2 },
+         { id: 'profile', label: 'Профиль', icon: User }
+       ].map(tab => {
+         const Icon = tab.icon;
+         const isAct = activeTab === tab.id;
+         return (
+           <button
+             key={tab.id}
+             onClick={() => switchTab(tab.id)}
+             className={`relative z-10 flex flex-col items-center py-1.5 rounded-xl transition-colors duration-200 ${isAct ? 'text-white font-bold' : 'text-slate-400'}`}
+           >
+             <Icon className={`w-5 h-5 mb-0.5 transition-transform duration-300 ${isAct ? 'scale-110 text-indigo-300' : ''}`} />
+             <span className="text-[10px]">{tab.label}</span>
+           </button>
+         );
+       })}
+     </div>
+   </nav>
 
       {/* Модалки */}
       {showLoginModal && (
