@@ -1198,12 +1198,12 @@ const currentPairInfo = useMemo(() => {
                   </div>
                   <div className="flex items-center justify-between pt-2 border-t border-white/5 text-[11px] text-slate-400">
                     <span>Загрузил: {mat.uploaded_by}</span>
-                    <a href={mat.file_url} target="_blank" rel="noreferrer" className="px-3 py-1 rounded-xl bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 font-bold flex items-center gap-1"><Download className="w-3.5 h-3.5" /> Открыть</a> <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5">
                    <button
                      onClick={async () => {
                        try {
-                         await api.sendMaterialToTg(mat.id);
-                         showToast('📩 Файл отправлен вам в Telegram!', 'success');
+                         const res = await api.sendMaterialToTg(mat.id);
+                         showToast(res?.message ? `📩 ${res.message}` : '📩 Файл отправлен вам в Telegram!', 'success');
                        } catch (err) {
                          showToast(err.message || 'Ошибка отправки', 'error');
                        }

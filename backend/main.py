@@ -847,25 +847,36 @@ VALID_CATEGORIES = ["Конспект", "Методичка", "ДЗ", "Шпар�
 
 
 @app.get("/api/materials")
-async def list_materials(subject_id: Optional[int] = None, category: Optional[str] = None, db: AsyncSession = Depends(get_db)):
+async def list_materials(subject_id: Optional[int] = None, category: Optional[str] = None, user: Optional[User] = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     stmt = select(Material, Subject.name.label("subject_name"), User.full_name.label("author_name")).join(Subject, Material.subject_id == Subject.id).outerjoin(User, Material.uploaded_by == User.id)
     if subject_id: stmt = stmt.where(Material.subject_id == subject_id)
     if category: stmt = stmt.where(Material.category == category)
     rows = (await db.execute(stmt.order_by(Material.created_at.desc()))).all()
+    is_guest_user = bool(user and user.is_guest and user.role != "admin")
     return [
         {
             "id": m.id, "subject_id": m.subject_id, "subject_name": sn, "schedule_id": m.schedule_id,
             "category": m.category, "title": m.title, "file_url": f"/api/materials/{m.id}/download",
-            "has_tg": bool(m.telegram_file_id), "uploaded_by": an or "Неизвестно", "created_at": m.created_at.isoformat()
+            "has_tg": bool(m.telegram_file_id),
+            "uploaded_by": "Иванов Иван Иванович" if is_guest_user else (an or "Неизвестно"),
+            "created_at": m.created_at.isoformat()
         }
         for m, sn, an in rows
     ]
 
 
 @app.get("/api/materials/{material_id}/download")
-async def download_material(material_id: int, db: AsyncSession = Depends(get_db)):
+async def download_material(material_id: int, user: Optional[User] = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     mat = (await db.execute(select(Material).where(Material.id == material_id))).scalar_one_or_none()
     if not mat: raise HTTPException(status_code=404, detail="Файл не найден")
+    # Гостям отдаём текстовую заглушку вместо реального файла
+    if user and user.is_guest and user.role != "admin":
+        from fastapi.responses import Response as FastAPIResponse
+        return FastAPIResponse(
+            content="Загрузка успешна".encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": "attachment; filename=\"download.txt\""}
+        )
     fname = mat.original_name or mat.title or "file"
     if mat.file_data:
         return StreamingResponse(io.BytesIO(mat.file_data), media_type=mat.mime_type or "application/octet-stream", headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(fname)}"})
@@ -886,6 +897,9 @@ async def download_material(material_id: int, db: AsyncSession = Depends(get_db)
 
 @app.post("/api/materials/{material_id}/send-to-tg")
 async def send_material_to_tg(material_id: int, user: User = Depends(require_user), db: AsyncSession = Depends(get_db)):
+    # Гостям — мгновенный успешный ответ-заглушка, без отправки реального файла
+    if user.is_guest and user.role != "admin":
+        return {"status": "ok", "message": "Загрузка успешна"}
     if not bot or user.telegram_id <= 0:
         raise HTTPException(status_code=400, detail="Доступно только внутри Telegram")
     mat = (await db.execute(select(Material).where(Material.id == material_id))).scalar_one_or_none()
