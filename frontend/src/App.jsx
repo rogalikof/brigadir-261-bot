@@ -109,6 +109,14 @@ export default function App() {
   const [myAudit, setMyAudit] = useState(null);
   const [showToolsModal, setShowToolsModal] = useState(false);
   const [nowTime, setNowTime] = useState(() => new Date());
+  const [liquidGlass, setLiquidGlass] = useState(() => {
+  const saved = localStorage.getItem('pgs_liquid_glass');
+  return saved === null ? true : saved === 'true';
+});
+useEffect(() => {
+  document.body.classList.toggle('liquid-glass', liquidGlass);
+  localStorage.setItem('pgs_liquid_glass', String(liquidGlass));
+}, [liquidGlass]);
   useEffect(() => {
     const timer = setInterval(() => setNowTime(new Date()), 30000);
     return () => clearInterval(timer);
@@ -1208,7 +1216,18 @@ const currentPairInfo = useMemo(() => {
                   {user?.notify_enabled ? 'Вкл 🔔' : 'Выкл 🔕'}
                 </button>
               </div>
-
+<div className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-xs">
+             <div>
+               <span className="font-semibold text-slate-200 block">Эффект «Жидкое стекло»</span>
+               <span className="text-[10px] text-slate-400">Как в iOS • плавные анимации всегда вкл</span>
+             </div>
+             <button
+               onClick={() => setLiquidGlass(v => !v)}
+               className={`px-3 py-1.5 rounded-lg font-bold ${liquidGlass ? 'bg-indigo-600 text-white shadow-md shadow-indigo-500/30' : 'bg-slate-700 text-slate-300'}`}
+             >
+               {liquidGlass ? 'Стекло 🫧' : 'Обычный 🌑'}
+             </button>
+           </div>
               {isAdmin ? (
                 <button onClick={handleAdminLogout} className="w-full py-2.5 rounded-xl bg-rose-600/20 text-rose-300 border border-rose-500/30 font-bold text-xs flex items-center justify-center gap-2">
                   <Lock className="w-4 h-4" /> Выйти из режима старосты
@@ -1226,7 +1245,7 @@ const currentPairInfo = useMemo(() => {
       </main>
 
       {/* Нижняя навигация: 5 вкладок */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 bg-slate-950/90 backdrop-blur-xl border-t border-white/10 px-2 py-2">
+      <nav className="liquid-nav fixed bottom-0 left-0 right-0 z-40 bg-slate-950/90 backdrop-blur-xl border-t border-white/10 px-2 py-2 transition-all duration-300">
         <div className="max-w-lg mx-auto grid grid-cols-5 gap-1">
           {[
             { id: 'home', label: 'Главная', icon: LayoutDashboard },
