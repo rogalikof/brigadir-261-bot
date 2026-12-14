@@ -10,10 +10,16 @@ import logging
 from html import escape as html_escape
 from difflib import SequenceMatcher
 from pathlib import Path
-from datetime import datetime, date, timedelta
-from typing import Optional, List, Dict, Any
+from datetime import datetime, date, timedelta, timezone
+from typing import Optional, List, Dict, Any, Tuple, Sequence
 from urllib.parse import parse_qsl, quote
 from contextlib import asynccontextmanager
+
+try:
+    from zoneinfo import ZoneInfo
+    CRIMEA_TZ = ZoneInfo("Europe/Moscow")
+except Exception:
+    CRIMEA_TZ = timezone(timedelta(hours=3))
 
 from dotenv import load_dotenv
 
@@ -54,7 +60,8 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sess
 from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy import (
     Column, Integer, BigInteger, String, Text, Boolean,
-    DateTime, ForeignKey, UniqueConstraint, select, func, delete, text, LargeBinary
+    DateTime, ForeignKey, UniqueConstraint, select, func, delete, text, LargeBinary,
+    or_, and_
 )
 
 from fastapi import (
@@ -63,7 +70,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
 from aiogram import Bot, Dispatcher, types, F
@@ -77,6 +84,12 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 Base = declarative_base()
 
 PHANTOM_NAMES = {"алексей петров", "студент тест"}
+
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+    key = Column(String(100), primary_key=True)
+    value = Column(String(500), nullable=False)
 
 
 class User(Base):
@@ -125,6 +138,7 @@ class Schedule(Base):
     time_end = Column(String(10), nullable=False)
     room = Column(String(255), nullable=False, default="")
     lesson_type = Column(String(20), nullable=False, default="")
+    subgroup = Column(Integer, default=0, nullable=False)
     homework_text = Column(Text, nullable=True)
     subject = relationship("Subject", back_populates="schedules")
     attendances = relationship("Attendance", back_populates="schedule", cascade="all, delete-orphan")
@@ -217,6 +231,15 @@ def get_effective_role(user: User) -> str:
     if user.access_status != "approved":
         return "pending"
     return "student"
+
+
+async def get_student_subgroup_map(db: AsyncSession) -> Dict[int, int]:
+    ids = (await db.execute(
+        select(User.id)
+        .where(User.is_guest == False, User.is_blocked == False, User.access_status == "approved")
+        .order_by(User.full_name.asc(), User.id.asc())
+    )).scalars().all()
+    return {uid: (1 if idx < 14 else 2) for idx, uid in enumerate(ids)}
 
 
 def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict[str, Any]]:
@@ -627,6 +650,89 @@ async def apply_auth_request_decision(
     }
 
 
+def format_schedule_digest_message(target_date_str: str, student_sub: int, pairs: Sequence[Any]) -> Optional[str]:
+    my_pairs = [(sc, sn) for sc, sn in pairs if (sc.subgroup or 0) in (0, student_sub)]
+    if not my_pairs:
+        return None
+    try:
+        dt_obj = date.fromisoformat(target_date_str)
+        wd_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+        date_label = f"{dt_obj.strftime('%d.%m.%Y')} ({wd_names[dt_obj.weekday()]})"
+    except Exception:
+        date_label = target_date_str
+
+    lines = [
+        f"🌙 <b>Расписание на завтра • {html_escape(date_label)}</b>",
+        f"👥 <b>{html_escape(GROUP_NAME)}</b> ({student_sub} подгруппа)",
+        "",
+    ]
+    for idx, (sc, subj_name) in enumerate(my_pairs, start=1):
+        ltype = f" [{html_escape(sc.lesson_type)}]" if sc.lesson_type else ""
+        sub_tag = f" ({sc.subgroup} ПГ)" if sc.subgroup in (1, 2) else ""
+        lines.append(f"{idx}. <b>{html_escape(sc.time_start)}–{html_escape(sc.time_end)}</b> • {html_escape(subj_name)}{ltype}{sub_tag}")
+        lines.append(f"   🚪 Ауд. {html_escape(sc.room or '—')}")
+        if sc.homework_text and sc.homework_text.strip():
+            lines.append(f"   📝 ДЗ: {html_escape(sc.homework_text.strip())}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+async def send_tomorrow_schedule_digest(force: bool = False) -> int:
+    if not bot:
+        return 0
+    now_local = datetime.now(CRIMEA_TZ)
+    tomorrow_str = (now_local.date() + timedelta(days=1)).isoformat()
+
+    async with async_session() as session:
+        if not force:
+            setting = (await session.execute(select(AppSetting).where(AppSetting.key == "last_auto_schedule_date"))).scalar_one_or_none()
+            if setting and setting.value == tomorrow_str:
+                return 0
+            if setting:
+                setting.value = tomorrow_str
+            else:
+                session.add(AppSetting(key="last_auto_schedule_date", value=tomorrow_str))
+            await session.commit()
+
+        rows = (await session.execute(
+            select(Schedule, Subject.name.label("subject_name"))
+            .join(Subject, Schedule.subject_id == Subject.id)
+            .where(Schedule.date == tomorrow_str)
+            .order_by(Schedule.time_start.asc(), Schedule.subgroup.asc())
+        )).all()
+        if not rows:
+            return 0
+
+        sub_map = await get_student_subgroup_map(session)
+        recipients = (await session.execute(
+            select(User).where(
+                User.notify_enabled == True,
+                User.is_blocked == False,
+                User.is_guest == False,
+                User.access_status == "approved",
+                User.telegram_id > 0,
+            )
+        )).scalars().all()
+
+    sent_count = 0
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📱 Открыть приложение", web_app=WebAppInfo(url=WEBAPP_URL))]
+    ])
+    for u in recipients:
+        u_sub = sub_map.get(u.id, 1)
+        msg_text = format_schedule_digest_message(tomorrow_str, u_sub, rows)
+        if not msg_text:
+            continue
+        try:
+            await bot.send_message(chat_id=u.telegram_id, text=msg_text, parse_mode="HTML", reply_markup=markup)
+            sent_count += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+    logger.info(f"Авторасписание на {tomorrow_str}: отправлено {sent_count} сообщений")
+    return sent_count
+
+
 @dp.message(CommandStart())
 async def handle_start(message: types.Message):
     tg_user = message.from_user
@@ -674,6 +780,32 @@ async def handle_start(message: types.Message):
         parse_mode="HTML",
         reply_markup=build_unverified_keyboard(),
     )
+
+
+@dp.message(Command("tomorrow"))
+async def handle_tomorrow_command(message: types.Message):
+    tg_user = message.from_user
+    if not tg_user:
+        return
+    async with async_session() as session:
+        user = (await session.execute(select(User).where(User.telegram_id == tg_user.id))).scalar_one_or_none()
+        if not user or user.is_blocked or user.is_guest or user.access_status != "approved":
+            await message.answer("🔒 Доступно только подтверждённым студентам группы.")
+            return
+        tomorrow_str = (datetime.now(CRIMEA_TZ).date() + timedelta(days=1)).isoformat()
+        rows = (await session.execute(
+            select(Schedule, Subject.name.label("subject_name"))
+            .join(Subject, Schedule.subject_id == Subject.id)
+            .where(Schedule.date == tomorrow_str)
+            .order_by(Schedule.time_start.asc(), Schedule.subgroup.asc())
+        )).all()
+        sub_map = await get_student_subgroup_map(session)
+        u_sub = sub_map.get(user.id, 1)
+    msg_text = format_schedule_digest_message(tomorrow_str, u_sub, rows)
+    if not msg_text:
+        await message.answer(f"📅 На завтра ({tomorrow_str}) пар для {u_sub} подгруппы нет.")
+    else:
+        await message.answer(msg_text, parse_mode="HTML", reply_markup=build_member_keyboard())
 
 
 @dp.callback_query(F.data == "request_guest_access")
@@ -849,6 +981,9 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
     lessons = kfu_data["lessons"]
     added = updated = subjects_added = 0
     subj_cache: Dict[str, int] = {s.name: s.id for s in (await db.execute(select(Subject))).scalars()}
+
+    slot_subgroups: Dict[Tuple[int, str, str], set] = {}
+    prepared_lessons: List[Tuple[int, int, Dict[str, Any]]] = []
     for lesson in lessons:
         subject_name = lesson["subject"].strip()
         if not subject_name:
@@ -859,15 +994,66 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
             await db.flush()
             subj_cache[subject_name] = ns.id
             subjects_added += 1
-        subject_id = subj_cache[subject_name]
-        existing = (await db.execute(select(Schedule).where(Schedule.subject_id == subject_id, Schedule.date == lesson["date"], Schedule.time_start == lesson["time_start"]))).scalar_one_or_none()
+        sid = subj_cache[subject_name]
+        l_sub = int(lesson.get("subgroup") or 0)
+        slot_subgroups.setdefault((sid, lesson["date"], lesson["time_start"]), set()).add(l_sub)
+        prepared_lessons.append((sid, l_sub, lesson))
+
+    for subject_id, l_sub, lesson in prepared_lessons:
+        existing = (await db.execute(
+            select(Schedule).where(
+                Schedule.subject_id == subject_id,
+                Schedule.date == lesson["date"],
+                Schedule.time_start == lesson["time_start"],
+                Schedule.subgroup == l_sub,
+            )
+        )).scalar_one_or_none()
+
+        inherited_hw = None
+        if not existing and l_sub in (1, 2):
+            subs_in_slot = slot_subgroups.get((subject_id, lesson["date"], lesson["time_start"]), set())
+            if 0 not in subs_in_slot:
+                legacy = (await db.execute(
+                    select(Schedule).where(
+                        Schedule.subject_id == subject_id,
+                        Schedule.date == lesson["date"],
+                        Schedule.time_start == lesson["time_start"],
+                        Schedule.subgroup == 0,
+                    )
+                )).scalar_one_or_none()
+                if legacy:
+                    legacy.subgroup = l_sub
+                    existing = legacy
+                else:
+                    other_sub = 2 if l_sub == 1 else 1
+                    sibling = (await db.execute(
+                        select(Schedule).where(
+                            Schedule.subject_id == subject_id,
+                            Schedule.date == lesson["date"],
+                            Schedule.time_start == lesson["time_start"],
+                            Schedule.subgroup == other_sub,
+                        )
+                    )).scalar_one_or_none()
+                    if sibling and sibling.homework_text:
+                        inherited_hw = sibling.homework_text
+
         l_type = lesson.get("lesson_type", "")
         if existing:
             existing.time_end, existing.room, existing.lesson_type = lesson["time_end"], lesson["room"], l_type
             updated += 1
         else:
-            db.add(Schedule(subject_id=subject_id, date=lesson["date"], time_start=lesson["time_start"], time_end=lesson["time_end"], room=lesson["room"], lesson_type=l_type))
+            db.add(Schedule(
+                subject_id=subject_id,
+                date=lesson["date"],
+                time_start=lesson["time_start"],
+                time_end=lesson["time_end"],
+                room=lesson["room"],
+                lesson_type=l_type,
+                subgroup=l_sub,
+                homework_text=inherited_hw,
+            ))
             added += 1
+
     await db.commit()
     return {"status": "ok", "added": added, "updated": updated, "total": len(lessons), "subjects_added": subjects_added, "weeks_ahead": WEEKS_AHEAD, "group_code": GROUP_CODE, "updated_at": kfu_data["updated_at"]}
 
@@ -884,6 +1070,7 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS access_status VARCHAR(30) NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS deputy_until TIMESTAMP NULL",
             "ALTER TABLE schedule ADD COLUMN IF NOT EXISTS lesson_type VARCHAR(20) NOT NULL DEFAULT ''",
+            "ALTER TABLE schedule ADD COLUMN IF NOT EXISTS subgroup INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE attendance ADD COLUMN IF NOT EXISTS is_locked BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE materials ADD COLUMN IF NOT EXISTS file_data BYTEA NULL",
             "ALTER TABLE materials ADD COLUMN IF NOT EXISTS mime_type VARCHAR(120) NULL",
@@ -908,7 +1095,6 @@ async def lifespan(app: FastAPI):
             WHERE access_status = '' OR access_status IS NULL
         """))
 
-    # Надёжная очистка фантомных записей («Алексей Петров» / «Студент Тест») с любым telegram_id и каскадом
     async with async_session() as cleanup_sess:
         all_users = (await cleanup_sess.execute(select(User))).scalars().all()
         removed_users = 0
@@ -954,10 +1140,25 @@ async def lifespan(app: FastAPI):
                 pass
             await asyncio.sleep(24 * 3600)
 
+    async def auto_schedule_loop():
+        await asyncio.sleep(10)
+        while True:
+            try:
+                now_local = datetime.now(CRIMEA_TZ)
+                if now_local.hour == 20:
+                    await send_tomorrow_schedule_digest(force=False)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                logger.error(f"Ошибка auto_schedule_loop: {e!r}")
+            await asyncio.sleep(60)
+
     kfu_sync_task = asyncio.create_task(kfu_daily_sync())
+    auto_sched_task = asyncio.create_task(auto_schedule_loop())
     yield
     stop_polling_event.set()
     kfu_sync_task.cancel()
+    auto_sched_task.cancel()
     if bot_task:
         bot_task.cancel()
         try:
@@ -972,7 +1173,7 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title=f"Староста API - {GROUP_NAME}", version="2.5.0", lifespan=lifespan)
+app = FastAPI(title=f"Староста API - {GROUP_NAME}", version="2.6.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
@@ -987,20 +1188,21 @@ class BulkImportRequest(BaseModel): lines: str
 class UserAdminUpdateRequest(BaseModel): full_name: Optional[str] = None; is_blocked: Optional[bool] = None; deputy_hours: Optional[int] = None
 class ResolveAuthRequest(BaseModel): action: str; target_user_id: Optional[int] = None; full_name: Optional[str] = None
 class SubjectCreate(BaseModel): name: str
-class ScheduleCreate(BaseModel): subject_id: int; date: str; time_start: str; time_end: str; room: str; lesson_type: str = ""; homework_text: Optional[str] = None; notify: bool = False
-class ScheduleUpdate(BaseModel): subject_id: Optional[int] = None; date: Optional[str] = None; time_start: Optional[str] = None; time_end: Optional[str] = None; room: Optional[str] = None; lesson_type: Optional[str] = None; homework_text: Optional[str] = None; notify: bool = False
+class ScheduleCreate(BaseModel): subject_id: int; date: str; time_start: str; time_end: str; room: str; lesson_type: str = ""; subgroup: int = 0; homework_text: Optional[str] = None; notify: bool = False
+class ScheduleUpdate(BaseModel): subject_id: Optional[int] = None; date: Optional[str] = None; time_start: Optional[str] = None; time_end: Optional[str] = None; room: Optional[str] = None; lesson_type: Optional[str] = None; subgroup: Optional[int] = None; homework_text: Optional[str] = None; notify: bool = False
 class QuickAttendanceRequest(BaseModel): schedule_id: int; status: str
 class BulkAttendanceItem(BaseModel): schedule_id: int; user_id: int; status: str; is_locked: Optional[bool] = None
 class AdminLoginRequest(BaseModel): password: str
 
 
-def serialize_user(u: User) -> Dict[str, Any]:
+def serialize_user(u: User, subgroup: Optional[int] = None) -> Dict[str, Any]:
     return {
         "id": u.id, "telegram_id": u.telegram_id, "full_name": u.full_name, "username": u.username,
         "role": u.role, "effective_role": get_effective_role(u), "notify_enabled": u.notify_enabled,
         "profile_completed": bool(u.profile_completed), "is_active": bool(u.is_active),
         "is_guest": bool(u.is_guest), "is_blocked": bool(u.is_blocked),
         "access_status": u.access_status,
+        "subgroup": subgroup,
         "deputy_until": u.deputy_until.isoformat() if u.deputy_until else None,
     }
 
@@ -1038,7 +1240,8 @@ async def get_me(
             return {"authenticated": True, "access": "pending" if req_data else "unregistered", "user": None, "tg_user": identity, "request": req_data}
         if user.is_guest or user.access_status == "guest":
             return {"authenticated": True, "access": "guest", "user": serialize_user(user)}
-        return {"authenticated": True, "access": "approved", "user": serialize_user(user)}
+        sub_map = await get_student_subgroup_map(db)
+        return {"authenticated": True, "access": "approved", "user": serialize_user(user, sub_map.get(user.id))}
 
     latest_req = await get_latest_auth_request(db, tg_id)
     if latest_req and latest_req.status == "blocked":
@@ -1074,7 +1277,8 @@ async def set_profile(
     if res["status"] == "conflict":
         raise HTTPException(status_code=409, detail=res["detail"])
     if res["status"] == "matched":
-        return {"status": "matched", "message": res["message"], "user": serialize_user(res["user"])}
+        sub_map = await get_student_subgroup_map(db)
+        return {"status": "matched", "message": res["message"], "user": serialize_user(res["user"], sub_map.get(res["user"].id))}
 
     req_obj = res["request"]
     background_tasks.add_task(
@@ -1171,7 +1375,8 @@ async def admin_login(
     user.role, user.is_guest, user.is_active, user.profile_completed, user.access_status = "admin", False, True, True, "approved"
     await db.commit()
     await db.refresh(user)
-    return {"status": "ok", "role": "admin", "user": serialize_user(user)}
+    sub_map = await get_student_subgroup_map(db)
+    return {"status": "ok", "role": "admin", "user": serialize_user(user, sub_map.get(user.id))}
 
 
 @app.post("/api/auth/admin-logout")
@@ -1179,12 +1384,13 @@ async def admin_logout(user: User = Depends(require_member), db: AsyncSession = 
     user.role = "student"
     await db.commit()
     await db.refresh(user)
-    return {"status": "ok", "role": "student", "user": serialize_user(user)}
+    sub_map = await get_student_subgroup_map(db)
+    return {"status": "ok", "role": "student", "user": serialize_user(user, sub_map.get(user.id))}
 
 
 @app.get("/api/users")
 async def list_users(include_blocked: bool = False, admin: User = Depends(require_attendance_editor), db: AsyncSession = Depends(get_db)):
-    from sqlalchemy import or_, and_
+    sub_map = await get_student_subgroup_map(db)
     if include_blocked:
         stmt = select(User).where(
             or_(
@@ -1195,7 +1401,7 @@ async def list_users(include_blocked: bool = False, admin: User = Depends(requir
         )
     else:
         stmt = select(User).where(User.is_guest == False, User.is_blocked == False, User.access_status == "approved")
-    return [serialize_user(u) for u in (await db.execute(stmt.order_by(User.full_name.asc()))).scalars().all()]
+    return [serialize_user(u, sub_map.get(u.id)) for u in (await db.execute(stmt.order_by(User.full_name.asc()))).scalars().all()]
 
 
 @app.get("/api/users/guests")
@@ -1215,7 +1421,8 @@ async def add_manual_student(payload: ProfileUpdateRequest, admin: User = Depend
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
-    return {"status": "ok", "user": serialize_user(new_user)}
+    sub_map = await get_student_subgroup_map(db)
+    return {"status": "ok", "user": serialize_user(new_user, sub_map.get(new_user.id))}
 
 
 @app.post("/api/users/import")
@@ -1282,7 +1489,8 @@ async def update_student_admin(
         target.deputy_until = None if payload.deputy_hours <= 0 else datetime.utcnow() + timedelta(hours=payload.deputy_hours)
     await db.commit()
     await db.refresh(target)
-    return {"status": "ok", "user": serialize_user(target)}
+    sub_map = await get_student_subgroup_map(db)
+    return {"status": "ok", "user": serialize_user(target, sub_map.get(target.id))}
 
 
 @app.delete("/api/users/{user_id}")
@@ -1350,8 +1558,20 @@ async def create_subject(payload: SubjectCreate, admin: User = Depends(require_a
 
 @app.get("/api/schedule")
 async def get_schedule(date_val: Optional[str] = Query(None, alias="date"), user: User = Depends(require_viewer), db: AsyncSession = Depends(get_db)):
-    target_date = date_val or date.today().isoformat()
-    rows = (await db.execute(select(Schedule, Subject.name.label("subject_name")).join(Subject, Schedule.subject_id == Subject.id).where(Schedule.date == target_date).order_by(Schedule.time_start.asc()))).all()
+    target_date = date_val or datetime.now(CRIMEA_TZ).date().isoformat()
+    sub_map = await get_student_subgroup_map(db)
+    my_sub = sub_map.get(user.id, 0) if user and not user.is_guest else 0
+
+    stmt = (
+        select(Schedule, Subject.name.label("subject_name"))
+        .join(Subject, Schedule.subject_id == Subject.id)
+        .where(Schedule.date == target_date)
+    )
+    if my_sub in (1, 2):
+        stmt = stmt.where(Schedule.subgroup.in_([0, my_sub]))
+    stmt = stmt.order_by(Schedule.time_start.asc(), Schedule.subgroup.asc())
+
+    rows = (await db.execute(stmt)).all()
     items = []
     for sched, subj_name in rows:
         my_status, my_locked = None, False
@@ -1363,10 +1583,11 @@ async def get_schedule(date_val: Optional[str] = Query(None, alias="date"), user
         items.append({
             "id": sched.id, "subject_id": sched.subject_id, "subject_name": subj_name, "date": sched.date,
             "time_start": sched.time_start, "time_end": sched.time_end, "room": sched.room,
-            "lesson_type": sched.lesson_type or "", "homework_text": sched.homework_text,
+            "lesson_type": sched.lesson_type or "", "subgroup": sched.subgroup or 0,
+            "homework_text": sched.homework_text,
             "my_status": my_status or "unknown", "my_locked": my_locked, "materials_count": mat_count
         })
-    return {"date": target_date, "items": items}
+    return {"date": target_date, "my_subgroup": my_sub, "items": items}
 
 
 @app.post("/api/schedule")
@@ -1374,12 +1595,14 @@ async def create_schedule(payload: ScheduleCreate, background_tasks: BackgroundT
     subject = (await db.execute(select(Subject).where(Subject.id == payload.subject_id))).scalar_one_or_none()
     if not subject:
         raise HTTPException(status_code=404, detail="Предмет не найден")
-    sched = Schedule(subject_id=payload.subject_id, date=payload.date, time_start=payload.time_start, time_end=payload.time_end, room=payload.room, lesson_type=payload.lesson_type, homework_text=payload.homework_text)
+    sub_val = payload.subgroup if payload.subgroup in (0, 1, 2) else 0
+    sched = Schedule(subject_id=payload.subject_id, date=payload.date, time_start=payload.time_start, time_end=payload.time_end, room=payload.room, lesson_type=payload.lesson_type, subgroup=sub_val, homework_text=payload.homework_text)
     db.add(sched)
     await db.commit()
     await db.refresh(sched)
     if payload.notify:
-        background_tasks.add_task(broadcast_notification, f"📅 <b>Новая пара ({GROUP_NAME})</b>\n📚 {subject.name}\n🗓 {payload.date} ({payload.time_start})\n🚪 {payload.room}\n📝 {payload.homework_text or 'Без ДЗ'}")
+        sub_txt = f" ({sub_val} ПГ)" if sub_val in (1, 2) else ""
+        background_tasks.add_task(broadcast_notification, f"📅 <b>Новая пара ({GROUP_NAME}){sub_txt}</b>\n📚 {subject.name}\n🗓 {payload.date} ({payload.time_start})\n🚪 {payload.room}\n📝 {payload.homework_text or 'Без ДЗ'}")
     return {"status": "ok", "id": sched.id}
 
 
@@ -1388,7 +1611,7 @@ async def update_schedule(schedule_id: int, payload: ScheduleUpdate, background_
     sched = (await db.execute(select(Schedule).where(Schedule.id == schedule_id))).scalar_one_or_none()
     if not sched:
         raise HTTPException(status_code=404, detail="Пара не найдена")
-    for field in ("subject_id", "date", "time_start", "time_end", "room", "lesson_type", "homework_text"):
+    for field in ("subject_id", "date", "time_start", "time_end", "room", "lesson_type", "subgroup", "homework_text"):
         val = getattr(payload, field)
         if val is not None:
             setattr(sched, field, val)
@@ -1514,14 +1737,17 @@ async def get_my_audit(user: User = Depends(require_viewer), db: AsyncSession = 
 
 @app.get("/api/attendance/journal")
 async def get_journal(date_val: Optional[str] = Query(None, alias="date"), editor: User = Depends(require_attendance_editor), db: AsyncSession = Depends(get_db)):
-    students = (await db.execute(select(User).where(User.is_guest == False, User.is_blocked == False, User.access_status == "approved").order_by(User.full_name.asc()))).scalars().all()
-    target_date = date_val or date.today().isoformat()
-    scheds = (await db.execute(select(Schedule, Subject.name.label("subject_name")).join(Subject, Schedule.subject_id == Subject.id).where(Schedule.date == target_date).order_by(Schedule.time_start.asc()))).all()
+    students = (await db.execute(select(User).where(User.is_guest == False, User.is_blocked == False, User.access_status == "approved").order_by(User.full_name.asc(), User.id.asc()))).scalars().all()
+    sub_map = {s.id: (1 if idx < 14 else 2) for idx, s in enumerate(students)}
+    target_date = date_val or datetime.now(CRIMEA_TZ).date().isoformat()
+    scheds = (await db.execute(select(Schedule, Subject.name.label("subject_name")).join(Subject, Schedule.subject_id == Subject.id).where(Schedule.date == target_date).order_by(Schedule.time_start.asc(), Schedule.subgroup.asc()))).all()
     result_pairs = []
     for sched, subj_name in scheds:
         atts = {a.user_id: a for a in (await db.execute(select(Attendance).where(Attendance.schedule_id == sched.id))).scalars().all()}
-        student_list = [{"user_id": s.id, "full_name": s.full_name, "username": s.username, "is_active": s.is_active, "effective_role": get_effective_role(s), "deputy_until": s.deputy_until.isoformat() if s.deputy_until else None, "status": atts[s.id].status if s.id in atts else "unknown", "is_locked": bool(atts[s.id].is_locked) if s.id in atts else False} for s in students]
-        result_pairs.append({"schedule_id": sched.id, "subject_name": subj_name, "lesson_type": sched.lesson_type or "", "time_start": sched.time_start, "time_end": sched.time_end, "room": sched.room, "students": student_list})
+        pair_sub = sched.subgroup or 0
+        visible_students = [s for s in students if pair_sub == 0 or sub_map.get(s.id, 1) == pair_sub]
+        student_list = [{"user_id": s.id, "full_name": s.full_name, "username": s.username, "is_active": s.is_active, "subgroup": sub_map.get(s.id, 1), "effective_role": get_effective_role(s), "deputy_until": s.deputy_until.isoformat() if s.deputy_until else None, "status": atts[s.id].status if s.id in atts else "unknown", "is_locked": bool(atts[s.id].is_locked) if s.id in atts else False} for s in visible_students]
+        result_pairs.append({"schedule_id": sched.id, "subject_name": subj_name, "lesson_type": sched.lesson_type or "", "subgroup": pair_sub, "time_start": sched.time_start, "time_end": sched.time_end, "room": sched.room, "students": student_list})
     return {"date": target_date, "pairs": result_pairs}
 
 
@@ -1562,14 +1788,15 @@ async def export_attendance_excel(admin: User = Depends(require_attendance_edito
     gfill, rfill, yfill, bfill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid"), PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid"), PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid"), PatternFill(start_color="BDD7EE", end_color="BDD7EE", fill_type="solid")
     thin = Border(left=Side(style='thin', color='D9D9D9'), right=Side(style='thin', color='D9D9D9'), top=Side(style='thin', color='D9D9D9'), bottom=Side(style='thin', color='D9D9D9'))
     ws["A1"], ws["A2"] = f"Журнал посещаемости группы {GROUP_NAME}", f"Сформирован: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
-    schedules_data = (await db.execute(select(Schedule, Subject.name.label("subject_name")).join(Subject, Schedule.subject_id == Subject.id).order_by(Schedule.date.asc(), Schedule.time_start.asc()))).all()
+    schedules_data = (await db.execute(select(Schedule, Subject.name.label("subject_name")).join(Subject, Schedule.subject_id == Subject.id).order_by(Schedule.date.asc(), Schedule.time_start.asc(), Schedule.subgroup.asc()))).all()
     students = (await db.execute(select(User).where(User.is_guest == False, User.is_blocked == False, User.access_status == "approved").order_by(User.full_name.asc()))).scalars().all()
     start_row = 4
     ws.cell(row=start_row, column=1, value="№").font, ws.cell(row=start_row, column=1).fill = hf, hfill
     ws.cell(row=start_row, column=2, value="ФИО").font, ws.cell(row=start_row, column=2).fill = hf, hfill
     col_idx, pair_cols = 3, {}
     for sched, subj_name in schedules_data:
-        c = ws.cell(row=start_row, column=col_idx, value=f"{sched.date}\n{subj_name[:12]}\n({sched.time_start})")
+        sub_lbl = f" {sched.subgroup}ПГ" if sched.subgroup in (1, 2) else ""
+        c = ws.cell(row=start_row, column=col_idx, value=f"{sched.date}\n{subj_name[:12]}{sub_lbl}\n({sched.time_start})")
         c.font, c.fill, c.alignment = hf, sfill, Alignment(horizontal="center", vertical="center", wrap_text=True)
         pair_cols[sched.id] = col_idx
         col_idx += 1
@@ -1641,8 +1868,7 @@ async def download_material(material_id: int, user: User = Depends(require_viewe
     if not mat:
         raise HTTPException(status_code=404, detail="Файл не найден")
     if user and user.is_guest and user.role != "admin":
-        from fastapi.responses import Response as FastAPIResponse
-        return FastAPIResponse(
+        return Response(
             content="Загрузка успешна".encode("utf-8"),
             media_type="text/plain; charset=utf-8",
             headers={"Content-Disposition": "attachment; filename=\"download.txt\""}

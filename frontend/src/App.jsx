@@ -76,6 +76,15 @@ function LessonTypeBadge({ type }) {
   return <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold border shrink-0 ${cls}`}>{type}</span>;
 }
 
+function SubgroupBadge({ subgroup }) {
+  if (!subgroup || subgroup === 0) return null;
+  return (
+    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/35 shrink-0">
+      {subgroup} ПГ
+    </span>
+  );
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('home');
   const TAB_ORDER = ['home', 'journal', 'schedule', 'knowledge', 'profile'];
@@ -180,7 +189,7 @@ export default function App() {
   const [editingSchedule, setEditingSchedule] = useState(null);
   const [scheduleForm, setScheduleForm] = useState({
     subject_id: '', date: getCrimeaTime().dateStr,
-    time_start: '08:30', time_end: '10:00', room: '', lesson_type: 'ПЗ', homework_text: '', notify: true
+    time_start: '08:30', time_end: '10:00', room: '', lesson_type: 'ПЗ', subgroup: 0, homework_text: '', notify: true
   });
 
   const [showMaterialModal, setShowMaterialModal] = useState(false);
@@ -1190,7 +1199,10 @@ export default function App() {
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <h3 className="text-base font-bold text-white">{currentPair.subject_name}</h3>
-                      <LessonTypeBadge type={currentPair.lesson_type} />
+                      <div className="flex items-center gap-1 shrink-0">
+                        <SubgroupBadge subgroup={currentPair.subgroup} />
+                        <LessonTypeBadge type={currentPair.lesson_type} />
+                      </div>
                     </div>
                     <p className="text-xs text-slate-400 mb-3">🚪 Ауд. <b>{currentPair.room || '—'}</b> • 📅 {currentPair.date}</p>
 
@@ -1308,7 +1320,11 @@ export default function App() {
                         <div className="flex items-center justify-between border-b border-white/5 pb-2">
                           <div>
                             <span className="text-[11px] font-bold text-indigo-400">{pair.time_start} - {pair.time_end}</span>
-                            <div className="flex items-center gap-2"><h4 className="text-sm font-bold text-white">{pair.subject_name}</h4><LessonTypeBadge type={pair.lesson_type} /></div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <h4 className="text-sm font-bold text-white">{pair.subject_name}</h4>
+                              <LessonTypeBadge type={pair.lesson_type} />
+                              <SubgroupBadge subgroup={pair.subgroup} />
+                            </div>
                           </div>
                           <span className="text-xs text-slate-400">Ауд. {pair.room || '—'}</span>
                         </div>
@@ -1400,7 +1416,7 @@ export default function App() {
                     <button onClick={handleKfuSync} disabled={kfuSyncing} className="px-2.5 py-2 rounded-xl bg-slate-800 text-indigo-300 border border-indigo-500/30 text-xs font-bold flex items-center gap-1">
                       <RefreshCw className={`w-3.5 h-3.5 ${kfuSyncing ? 'animate-spin' : ''}`} /> КФУ
                     </button>
-                    <button onClick={() => { setEditingSchedule(null); setScheduleForm({ subject_id: subjects[0]?.id || '', date: selectedDate, time_start: '08:30', time_end: '10:00', room: '', lesson_type: 'ПЗ', homework_text: '', notify: true }); setShowScheduleModal(true); }} className="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold flex items-center gap-1"><Plus className="w-4 h-4" /> Пара</button>
+                    <button onClick={() => { setEditingSchedule(null); setScheduleForm({ subject_id: subjects[0]?.id || '', date: selectedDate, time_start: '08:30', time_end: '10:00', room: '', lesson_type: 'ПЗ', subgroup: 0, homework_text: '', notify: true }); setShowScheduleModal(true); }} className="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold flex items-center gap-1"><Plus className="w-4 h-4" /> Пара</button>
                   </div>
                 )}
               </div>
@@ -1457,11 +1473,15 @@ export default function App() {
                                 }`}>{item.time_start} - {item.time_end}</span>
                                 <span className="text-xs text-slate-400 truncate">Ауд. <b>{item.room || '—'}</b></span>
                               </div>
-                              <div className="flex items-center gap-2"><h3 className="text-base font-bold text-white">{item.subject_name}</h3><LessonTypeBadge type={item.lesson_type} /></div>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <h3 className="text-base font-bold text-white">{item.subject_name}</h3>
+                                <LessonTypeBadge type={item.lesson_type} />
+                                <SubgroupBadge subgroup={item.subgroup} />
+                              </div>
                             </div>
                             {isAdmin && (
                               <div className="flex items-center gap-1 shrink-0">
-                                <button onClick={() => { setEditingSchedule(item); setScheduleForm({ subject_id: item.subject_id, date: item.date, time_start: item.time_start, time_end: item.time_end, room: item.room, lesson_type: item.lesson_type || '', homework_text: item.homework_text || '', notify: false }); setShowScheduleModal(true); }} className="p-1.5 text-slate-400 hover:text-indigo-400"><Edit2 className="w-3.5 h-3.5" /></button>
+                                <button onClick={() => { setEditingSchedule(item); setScheduleForm({ subject_id: item.subject_id, date: item.date, time_start: item.time_start, time_end: item.time_end, room: item.room, lesson_type: item.lesson_type || '', subgroup: item.subgroup || 0, homework_text: item.homework_text || '', notify: false }); setShowScheduleModal(true); }} className="p-1.5 text-slate-400 hover:text-indigo-400"><Edit2 className="w-3.5 h-3.5" /></button>
                                 <button onClick={async () => { if (window.confirm('Удалить пару?')) { await api.deleteSchedule(item.id); loadSchedule(selectedDate); } }} className="p-1.5 text-slate-400 hover:text-rose-400"><Trash2 className="w-3.5 h-3.5" /></button>
                               </div>
                             )}
@@ -1598,14 +1618,14 @@ export default function App() {
                     <b className="text-emerald-300">{isGuest ? '👁 Гостевой' : user?.is_active ? '🟢 Активен' : '⚪ Не зарегистрирован'}</b>
                   </div>
                   <div className="p-3 rounded-xl bg-slate-900/60">
-                    <span className="text-[10px] text-slate-400 block">Группа</span>
-                    <b className="text-white">С(ПГС)-б-о 261</b>
+                    <span className="text-[10px] text-slate-400 block">Группа и подгруппа</span>
+                    <b className="text-white">С(ПГС)-б-о 261{user?.subgroup ? ` • ${user.subgroup} ПГ` : ''}</b>
                   </div>
                 </div>
 
                 {!isGuest && (
                   <div className="flex items-center justify-between p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-xs">
-                    <span className="font-semibold text-slate-200">Уведомления о парах и файлах</span>
+                    <span className="font-semibold text-slate-200">Уведомления и авторасписание (20:00)</span>
                     <button
                       onClick={async () => { const r = await api.toggleNotify(); setUser(p => ({ ...p, notify_enabled: r.notify_enabled })); showToast(r.notify_enabled ? '🔔 Включены' : '🔕 Выключены'); }}
                       className={`px-3 py-1.5 rounded-lg font-bold ${user?.notify_enabled ? 'bg-indigo-600 text-white' : 'bg-slate-700 text-slate-300'}`}
@@ -1737,7 +1757,10 @@ export default function App() {
             <div className="overflow-y-auto space-y-2 text-xs">
               {activeRoster.map((u, idx) => (
                 <div key={u.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-900/70 border border-slate-800">
-                  <div><p className="font-bold text-white">{idx + 1}. {u.full_name}</p><span className="text-indigo-400">{u.username ? `@${u.username}` : 'Не привязан к ТГ'}</span></div>
+                  <div>
+                    <p className="font-bold text-white">{idx + 1}. {u.full_name} <span className="text-[10px] text-sky-400 font-semibold">({u.subgroup || (idx < 14 ? 1 : 2)} ПГ)</span></p>
+                    <span className="text-indigo-400">{u.username ? `@${u.username}` : 'Не привязан к ТГ'}</span>
+                  </div>
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${u.is_active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-400'}`}>{u.is_active ? 'Активен' : 'Не зарегистрирован'}</span>
                 </div>
               ))}
@@ -1807,11 +1830,16 @@ export default function App() {
               <select value={scheduleForm.subject_id} onChange={(e) => setScheduleForm({ ...scheduleForm, subject_id: Number(e.target.value) })} required className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white">
                 <option value="">Выберите предмет</option>{subjects.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <input type="date" value={scheduleForm.date} onChange={(e) => setScheduleForm({ ...scheduleForm, date: e.target.value })} required className="bg-slate-900 border border-slate-700 rounded-xl p-2 text-white" />
                 <input type="text" placeholder="Ауд." value={scheduleForm.room} onChange={(e) => setScheduleForm({ ...scheduleForm, room: e.target.value })} required className="bg-slate-900 border border-slate-700 rounded-xl p-2 text-white" />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
                 <select value={scheduleForm.lesson_type} onChange={(e) => setScheduleForm({ ...scheduleForm, lesson_type: e.target.value })} className="bg-slate-900 border border-slate-700 rounded-xl p-2 text-white">
                   <option value="ПЗ">ПЗ (зелёный)</option><option value="ЛК">ЛК (жёлтый)</option><option value="ЛР">ЛР (синий)</option>
+                </select>
+                <select value={scheduleForm.subgroup} onChange={(e) => setScheduleForm({ ...scheduleForm, subgroup: Number(e.target.value) })} className="bg-slate-900 border border-slate-700 rounded-xl p-2 text-white">
+                  <option value={0}>Вся группа</option><option value={1}>1 подгруппа</option><option value={2}>2 подгруппа</option>
                 </select>
               </div>
               <div className="grid grid-cols-2 gap-2">

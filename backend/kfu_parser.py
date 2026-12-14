@@ -86,6 +86,13 @@ def build_dates_for_lesson(
     building = lesson.get("корпус", "")
     full_room = f"{room}, {building}".strip(", ") if building else room
 
+    try:
+        subgroup = int(lesson.get("подгруппа") or 0)
+    except (TypeError, ValueError):
+        subgroup = 0
+    if subgroup not in (0, 1, 2):
+        subgroup = 0
+
     if pair_num not in bells_map:
         return []
 
@@ -106,6 +113,7 @@ def build_dates_for_lesson(
                         "teacher": teacher_str,
                         "room": full_room,
                         "parity": parity,
+                        "subgroup": subgroup,
                     })
             except ValueError:
                 pass
@@ -131,6 +139,7 @@ def build_dates_for_lesson(
                     "teacher": teacher_str,
                     "room": full_room,
                     "parity": parity,
+                    "subgroup": subgroup,
                 })
         current_monday += timedelta(weeks=1)
 
@@ -166,9 +175,11 @@ async def fetch_kfu_schedule(
     for lesson in lessons_template:
         all_lessons.extend(build_dates_for_lesson(lesson, bells_map, ch_mondays, start_date, end_date))
 
-    merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    # Не склеиваем 1 ПГ и 2 ПГ друг с другом — ключ включает subgroup
+    merged: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
     for item in all_lessons:
-        key = (item["date"], item["time_start"], item["subject"].strip())
+        sub = int(item.get("subgroup") or 0)
+        key = (item["date"], item["time_start"], item["subject"].strip(), sub)
         if key not in merged:
             merged[key] = item
         else:
@@ -180,7 +191,7 @@ async def fetch_kfu_schedule(
                 merged[key]["lesson_type"] = f"{merged[key]['lesson_type']}/{item['lesson_type']}".strip("/")
 
     all_lessons = list(merged.values())
-    all_lessons.sort(key=lambda x: (x["date"], x["time_start"]))
+    all_lessons.sort(key=lambda x: (x["date"], x["time_start"], x.get("subgroup", 0)))
 
     return {
         "lessons": all_lessons,
