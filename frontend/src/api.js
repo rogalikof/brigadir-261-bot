@@ -24,8 +24,6 @@ function getAuthHeaders() {
   const headers = {};
   if (tg && tg.initData) {
     headers['X-Telegram-Init-Data'] = tg.initData;
-  } else {
-    headers['X-Dev-Telegram-Id'] = '100000002';
   }
   return headers;
 }
@@ -60,7 +58,7 @@ export const api = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ full_name })
   }),
-  enterGuest: () => request('/api/auth/enter-guest', { method: 'POST' }),
+  requestGuestAccess: () => request('/api/auth/request-guest', { method: 'POST' }),
   adminLogin: (password) => request('/api/auth/admin-login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -69,6 +67,7 @@ export const api = {
   adminLogout: () => request('/api/auth/admin-logout', { method: 'POST' }),
 
   getUsers: (includeBlocked = false) => request(`/api/users?include_blocked=${includeBlocked}`),
+  getGuests: () => request('/api/users/guests'),
   addManualStudent: (full_name) => request('/api/users/manual', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -149,6 +148,24 @@ export const api = {
 
   getMaterials: () => request('/api/materials'),
   sendMaterialToTg: (id) => request(`/api/materials/${id}/send-to-tg`, { method: 'POST' }),
+  openMaterial: async (mat) => {
+    const res = await fetch(mat.file_url, { headers: getAuthHeaders() });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `Ошибка ${res.status}` }));
+      throw new Error(err.detail || 'Не удалось открыть файл');
+    }
+    const blob = await res.blob();
+    const blobUrl = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.target = '_blank';
+    a.rel = 'noreferrer';
+    a.download = mat.title || 'file';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
+  },
   uploadMaterialsBatch: async (formData) => {
     const res = await fetch('/api/materials/upload-batch', {
       method: 'POST',
