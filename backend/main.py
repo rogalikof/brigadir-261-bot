@@ -1445,6 +1445,7 @@ async def enter_guest():
 
 
 @app.post("/api/auth/admin-login")
+
 async def admin_login(
     payload: AdminLoginRequest,
     request: Request,
@@ -1485,7 +1486,13 @@ async def admin_login(
     _admin_fail_tracker.pop(lock_key_tg, None)
     _admin_lock_until.pop(lock_key_ip, None)
     _admin_lock_until.pop(lock_key_tg, None)
-
+    if ADMIN_TELEGRAM_ID.isdigit() and int(ADMIN_TELEGRAM_ID) != tg_id:
+        uname = f"@{html_escape(identity.get('username') or '')}" if identity.get("username") else f"ID {tg_id}"
+        background_tasks.add_task(
+            notify_admins,
+            f"🚫 <b>Попытка входа старосты с чужого аккаунта!</b>\nПользователь: {uname}\nIP: <code>{html_escape(ip)}</code>"
+        )
+        raise HTTPException(status_code=403, detail="Вход старосты разрешён только с зарегистрированного аккаунта Telegram")
     user = (await db.execute(select(User).where(User.telegram_id == tg_id))).scalar_one_or_none()
     if user:
         if user.is_blocked or user.access_status == "blocked":
@@ -2141,7 +2148,15 @@ async def spa_fallback(full_path: str):
     if full_path.startswith("api/") or full_path.startswith("uploads/"):
         raise HTTPException(status_code=404, detail="Not found")
     if FRONTEND_INDEX.exists():
-        return FileResponse(str(FRONTEND_INDEX), media_type="text/html")
+        return FileResponse(
+            str(FRONTEND_INDEX),
+            media_type="text/html",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            }
+        )
     return HTMLResponse(content="<h1>Frontend не собран</h1>", status_code=503)
 
 
