@@ -533,21 +533,22 @@ export default function App() {
     }
   };
 
-  const handleBlockGuest = async (guest) => {
+  const handleToggleGuestBlock = async (guest) => {
     try {
-      await api.updateStudent(guest.id, { is_blocked: true });
-      showToast(`🚫 ${guest.full_name} заблокирован`, 'info');
+      const nextBlocked = !guest.is_blocked;
+      await api.updateStudent(guest.id, { is_blocked: nextBlocked });
+      showToast(nextBlocked ? `🚫 ${guest.full_name} заблокирован` : `✅ ${guest.full_name} снова в режиме гостя`, nextBlocked ? 'info' : 'success');
       await loadAdminExtras(true);
     } catch (err) {
       showToast(err.message || 'Ошибка', 'error');
     }
   };
 
-  const handleRevokeGuest = async (guest) => {
-    if (!window.confirm(`Отозвать гостевой доступ у ${guest.full_name}?`)) return;
+  const handleDeleteGuest = async (guest) => {
+    if (!window.confirm(`Полностью удалить ${guest.full_name} из списка гостей?`)) return;
     try {
       await api.deleteUser(guest.id);
-      showToast(`Доступ гостя ${guest.full_name} отозван`);
+      showToast(`Гость ${guest.full_name} удалён из списка`);
       await loadAdminExtras(true);
     } catch (err) {
       showToast(err.message || 'Ошибка', 'error');
@@ -643,6 +644,7 @@ export default function App() {
   const inactiveRoster = allUsers.filter(u => !u.is_active && !u.is_blocked);
   const blockedUsers = allUsers.filter(u => u.is_blocked);
   const activeRoster = allUsers.filter(u => !u.is_blocked);
+  const activeGuestsCount = guestsList.filter(g => !g.is_blocked).length;
 
   const renderAdminRequestsAndGuests = () => {
     if (!isAdmin) return null;
@@ -717,35 +719,59 @@ export default function App() {
           ))}
         </div>
 
+        {/* Полный список всех, кто когда-либо входил в режим гостя (активные + заблокированные) */}
         <div className="glass-panel rounded-2xl p-4 border border-amber-500/25 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-amber-200 flex items-center gap-2">
-              <Eye className="w-4 h-4 text-amber-400" /> Гости (режим просмотра) ({guestsList.length})
+              <Eye className="w-4 h-4 text-amber-400" /> История гостей ({guestsList.length})
             </h3>
-            <span className="text-[10px] text-slate-400">Не входят в список группы</span>
+            <span className="text-[10px] text-slate-400">
+              Активных: <b className="text-amber-300">{activeGuestsCount}</b> • В ЧС: <b className="text-rose-300">{guestsList.length - activeGuestsCount}</b>
+            </span>
           </div>
           {guestsList.length === 0 ? (
-            <p className="text-xs text-slate-400">Активных гостей нет</p>
+            <p className="text-xs text-slate-400">В режим гостя ещё никто не входил</p>
           ) : guestsList.map((g, idx) => (
-            <div key={g.id} className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 text-xs">
+            <div
+              key={g.id}
+              className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border text-xs ${
+                g.is_blocked
+                  ? 'bg-rose-950/20 border-rose-500/30'
+                  : 'bg-slate-900/70 border-slate-800'
+              }`}
+            >
               <div className="min-w-0">
-                <p className="font-bold text-white truncate">{idx + 1}. {g.full_name}</p>
-                <span className="text-[11px] text-amber-300/80">
-                  {g.username ? `@${g.username}` : `ID ${g.telegram_id}`} • 👁 Гость
+                <div className="flex items-center gap-1.5">
+                  <p className="font-bold text-white truncate">{idx + 1}. {g.full_name}</p>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold shrink-0 ${
+                      g.is_blocked
+                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                    }`}
+                  >
+                    {g.is_blocked ? '🚫 Заблокирован' : '👁 Допущен'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-400 block mt-0.5">
+                  {g.username ? `@${g.username}` : `ID ${g.telegram_id}`}
                 </span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
-                  onClick={() => handleBlockGuest(g)}
-                  className="px-2.5 py-1.5 rounded-lg bg-rose-600/25 text-rose-300 border border-rose-500/30 font-semibold"
-                  title="Заблокировать"
+                  onClick={() => handleToggleGuestBlock(g)}
+                  className={`px-2.5 py-1.5 rounded-lg font-semibold border ${
+                    g.is_blocked
+                      ? 'bg-emerald-600/25 text-emerald-300 border-emerald-500/35'
+                      : 'bg-rose-600/25 text-rose-300 border-rose-500/35'
+                  }`}
                 >
-                  В ЧС
+                  {g.is_blocked ? 'Разблокировать' : 'Заблокировать'}
                 </button>
                 <button
-                  onClick={() => handleRevokeGuest(g)}
-                  className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-rose-400 border border-slate-700"
-                  title="Отозвать гостевой доступ"
+                  onClick={() => handleDeleteGuest(g)}
+                  className="p-1.5 rounded-lg bg-slate-800 text-slate-400 hover:text-rose-400 border border-slate-700"
+                  title="Удалить из истории"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -756,7 +782,7 @@ export default function App() {
 
         <div className="glass-panel rounded-2xl p-4 border border-rose-500/20 space-y-3">
           <h3 className="text-sm font-bold text-rose-300 flex items-center gap-2">
-            <Ban className="w-4 h-4" /> Чёрный список ({blockedUsers.length})
+            <Ban className="w-4 h-4" /> Общий чёрный список ({blockedUsers.length})
           </h3>
           {blockedUsers.length === 0 ? (
             <p className="text-xs text-slate-400">Пусто</p>

@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import hmac
 import hashlib
 import json
@@ -7,12 +8,13 @@ import io
 import uuid
 import asyncio
 import logging
+from collections import defaultdict, deque
 from html import escape as html_escape
 from difflib import SequenceMatcher
 from pathlib import Path
 from datetime import datetime, date, timedelta, timezone
 from typing import Optional, List, Dict, Any, Tuple, Sequence
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, urlparse
 from contextlib import asynccontextmanager
 
 try:
@@ -37,6 +39,8 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "https://example.com").strip()
 STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID", "").strip()
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
+ALLOW_DEV_AUTH = os.getenv("ALLOW_DEV_AUTH", "").strip().lower() == "true"
+ADMIN_TELEGRAM_ID = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
 
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -66,7 +70,7 @@ from sqlalchemy import (
 
 from fastapi import (
     FastAPI, Depends, HTTPException, Query, UploadFile,
-    File, Form, Header, BackgroundTasks
+    File, Form, Header, BackgroundTasks, Request
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -84,6 +88,31 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 Base = declarative_base()
 
 PHANTOM_NAMES = {"алексей петров", "студент тест"}
+
+_rate_buckets: Dict[str, deque] = defaultdict(deque)
+_admin_fail_tracker: Dict[str, List[float]] = defaultdict(list)
+_admin_lock_until: Dict[str, float] = {}
+_auth_notify_cooldown: Dict[int, float] = {}
+_bot_msg_cooldown: Dict[int, float] = {}
+
+
+def get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_sliding_rate_limit(key: str, limit: int, window_sec: int) -> bool:
+    now = time.time()
+    q = _rate_buckets[key]
+    cutoff = now - window_sec
+    while q and q[0] < cutoff:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
 
 
 class AppSetting(Base):
@@ -103,6 +132,7 @@ class User(Base):
     profile_completed = Column(Boolean, default=False, nullable=False)
     is_active = Column(Boolean, default=False, nullable=False)
     is_guest = Column(Boolean, default=False, nullable=False)
+    ever_guest = Column(Boolean, default=False, nullable=False)
     is_blocked = Column(Boolean, default=False, nullable=False)
     access_status = Column(String(30), default="pending", nullable=False)
     deputy_until = Column(DateTime, nullable=True)
@@ -242,13 +272,20 @@ async def get_student_subgroup_map(db: AsyncSession) -> Dict[int, int]:
     return {uid: (1 if idx < 14 else 2) for idx, uid in enumerate(ids)}
 
 
-def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict[str, Any]]:
+def validate_telegram_init_data(init_data: str, bot_token: str, max_age_sec: int = 86400) -> Optional[Dict[str, Any]]:
     if not init_data or not bot_token:
         return None
     try:
         parsed = dict(parse_qsl(init_data, keep_blank_values=True))
         received_hash = parsed.pop("hash", None)
         if not received_hash:
+            return None
+        auth_date_raw = parsed.get("auth_date")
+        if not auth_date_raw or not str(auth_date_raw).isdigit():
+            return None
+        auth_ts = int(auth_date_raw)
+        now_ts = int(time.time())
+        if now_ts - auth_ts > max_age_sec or auth_ts - now_ts > 300:
             return None
         data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
         secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
@@ -259,10 +296,6 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict
         return json.loads(user_raw) if user_raw else parsed
     except Exception:
         return None
-
-
-ALLOW_DEV_AUTH = os.getenv("ALLOW_DEV_AUTH", "").strip().lower() == "true"
-ADMIN_TELEGRAM_ID = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
 
 
 def extract_tg_identity(
@@ -407,6 +440,11 @@ async def get_admin_telegram_ids(session: AsyncSession) -> List[int]:
 async def notify_admins_auth_request(req_id: int, tg_id: int, username: Optional[str], tg_name: Optional[str], entered_fio: str):
     if not bot:
         return
+    now = time.time()
+    if now - _auth_notify_cooldown.get(tg_id, 0) < 300:
+        return
+    _auth_notify_cooldown[tg_id] = now
+
     try:
         async with async_session() as session:
             ids = await get_admin_telegram_ids(session)
@@ -462,7 +500,7 @@ async def verify_or_create_request(
     tg_name: str,
     entered_fio: str
 ) -> Dict[str, Any]:
-    entered = clean_fio_line(entered_fio)
+    entered = clean_fio_line(entered_fio)[:120]
     if len(entered) < 2:
         return {"status": "invalid", "detail": "Введите корректное ФИО"}
 
@@ -506,6 +544,7 @@ async def verify_or_create_request(
         best_candidate.notify_enabled = old_notify
         best_candidate.is_active = True
         best_candidate.is_guest = False
+        best_candidate.ever_guest = False
         best_candidate.is_blocked = False
         best_candidate.access_status = "approved"
         best_candidate.profile_completed = True
@@ -572,6 +611,7 @@ async def apply_auth_request_decision(
         target.username = req_obj.username
         target.is_active = True
         target.is_guest = False
+        target.ever_guest = False
         target.is_blocked = False
         target.access_status = "approved"
         target.profile_completed = True
@@ -589,6 +629,7 @@ async def apply_auth_request_decision(
         requester.username = req_obj.username
         requester.is_active = True
         requester.is_guest = False
+        requester.ever_guest = False
         requester.is_blocked = False
         requester.access_status = "approved"
         requester.profile_completed = True
@@ -608,6 +649,7 @@ async def apply_auth_request_decision(
         requester.role = "student"
         requester.is_active = True
         requester.is_guest = True
+        requester.ever_guest = True
         requester.is_blocked = False
         requester.access_status = "guest"
         requester.profile_completed = True
@@ -618,7 +660,7 @@ async def apply_auth_request_decision(
     elif action == "block":
         blk_name = clean_fio_line(req_obj.tg_name or req_obj.entered_fio or "") or f"ID {req_obj.telegram_id}"
         if not requester:
-            requester = User(telegram_id=req_obj.telegram_id, full_name=blk_name, username=req_obj.username, role="student")
+            requester = User(telegram_id=req_obj.telegram_id, full_name=blk_name, username=req_obj.username, role="student", ever_guest=False)
             db.add(requester)
         requester.username = req_obj.username
         requester.is_active = False
@@ -813,6 +855,12 @@ async def handle_request_guest_callback(callback: types.CallbackQuery):
     tg_user = callback.from_user
     if not tg_user:
         return
+    now = time.time()
+    if now - _bot_msg_cooldown.get(tg_user.id, 0) < 10:
+        await callback.answer("Подождите несколько секунд", show_alert=False)
+        return
+    _bot_msg_cooldown[tg_user.id] = now
+
     async with async_session() as session:
         user = (await session.execute(select(User).where(User.telegram_id == tg_user.id))).scalar_one_or_none()
         if await is_tg_blocked(session, tg_user.id, user):
@@ -907,6 +955,11 @@ async def handle_unverified_fio_message(message: types.Message):
     tg_user = message.from_user
     if not tg_user:
         return
+    now = time.time()
+    if now - _bot_msg_cooldown.get(tg_user.id, 0) < 5:
+        return
+    _bot_msg_cooldown[tg_user.id] = now
+
     async with async_session() as session:
         user = (await session.execute(select(User).where(User.telegram_id == tg_user.id))).scalar_one_or_none()
         if await is_tg_blocked(session, tg_user.id, user):
@@ -1060,12 +1113,18 @@ async def run_kfu_sync(db: AsyncSession) -> Dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if ALLOW_DEV_AUTH:
+        logger.warning("ВНИМАНИЕ: ALLOW_DEV_AUTH=true! Отключите это в продакшене.")
+    if ADMIN_PASSWORD == "12345":
+        logger.warning("ВНИМАНИЕ: Используется стандартный ADMIN_PASSWORD='12345'! Срочно смените его в .env / Render.")
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         migrations = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS ever_guest BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS access_status VARCHAR(30) NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS deputy_until TIMESTAMP NULL",
@@ -1093,6 +1152,10 @@ async def lifespan(app: FastAPI):
                 ELSE 'pending'
             END
             WHERE access_status = '' OR access_status IS NULL
+        """))
+        await conn.execute(text("""
+            UPDATE users SET ever_guest = TRUE
+            WHERE access_status = 'guest' OR (is_guest = TRUE AND role != 'admin')
         """))
 
     async with async_session() as cleanup_sess:
@@ -1173,12 +1236,50 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title=f"Староста API - {GROUP_NAME}", version="2.6.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(
+    title=f"Староста API - {GROUP_NAME}",
+    version="2.7.1",
+    lifespan=lifespan,
+    docs_url="/docs" if ALLOW_DEV_AUTH else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if ALLOW_DEV_AUTH else None,
+)
+
+_parsed_web = urlparse(WEBAPP_URL)
+_allowed_origins: List[str] = ["http://127.0.0.1:5173", "http://localhost:5173"]
+if _parsed_web.scheme and _parsed_web.netloc and _parsed_web.netloc != "example.com":
+    _allowed_origins.append(f"{_parsed_web.scheme}://{_parsed_web.netloc}")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Telegram-Init-Data", "X-Dev-Telegram-Id"],
+)
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path != "/api/health":
+        ip = get_client_ip(request)
+        if path in ("/api/auth/set-profile", "/api/auth/request-guest"):
+            if not check_sliding_rate_limit(f"auth:{ip}", limit=12, window_sec=60):
+                return JSONResponse({"detail": "Слишком много запросов. Подождите минуту."}, status_code=429)
+        else:
+            if not check_sliding_rate_limit(f"api:{ip}", limit=150, window_sec=60):
+                return JSONResponse({"detail": "Превышен лимит запросов. Попробуйте чуть позже."}, status_code=429)
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return response
+
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
 FRONTEND_INDEX = FRONTEND_DIST / "index.html"
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 if (FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="frontend-assets")
 
@@ -1200,7 +1301,7 @@ def serialize_user(u: User, subgroup: Optional[int] = None) -> Dict[str, Any]:
         "id": u.id, "telegram_id": u.telegram_id, "full_name": u.full_name, "username": u.username,
         "role": u.role, "effective_role": get_effective_role(u), "notify_enabled": u.notify_enabled,
         "profile_completed": bool(u.profile_completed), "is_active": bool(u.is_active),
-        "is_guest": bool(u.is_guest), "is_blocked": bool(u.is_blocked),
+        "is_guest": bool(u.is_guest), "ever_guest": bool(u.ever_guest), "is_blocked": bool(u.is_blocked),
         "access_status": u.access_status,
         "subgroup": subgroup,
         "deputy_until": u.deputy_until.isoformat() if u.deputy_until else None,
@@ -1346,14 +1447,45 @@ async def enter_guest():
 @app.post("/api/auth/admin-login")
 async def admin_login(
     payload: AdminLoginRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
     identity: Optional[Dict[str, Any]] = Depends(extract_tg_identity),
     db: AsyncSession = Depends(get_db),
 ):
     if not identity:
         raise HTTPException(status_code=401, detail="Откройте приложение через Telegram")
-    if payload.password.strip() != ADMIN_PASSWORD:
-        raise HTTPException(status_code=401, detail="Неверный пароль старосты")
+
     tg_id = identity["telegram_id"]
+    ip = get_client_ip(request)
+    lock_key_ip = f"ip:{ip}"
+    lock_key_tg = f"tg:{tg_id}"
+    now = time.time()
+
+    for lk in (lock_key_ip, lock_key_tg):
+        if _admin_lock_until.get(lk, 0) > now:
+            mins_left = max(1, int((_admin_lock_until[lk] - now) // 60) + 1)
+            raise HTTPException(status_code=429, detail=f"Слишком много неверных попыток. Повторите через {mins_left} мин.")
+
+    if not hmac.compare_digest(payload.password.strip(), ADMIN_PASSWORD):
+        for lk in (lock_key_ip, lock_key_tg):
+            fails = [t for t in _admin_fail_tracker[lk] if now - t < 900]
+            fails.append(now)
+            _admin_fail_tracker[lk] = fails
+            if len(fails) >= 5:
+                _admin_lock_until[lk] = now + 900
+        if len(_admin_fail_tracker[lock_key_tg]) in (3, 5):
+            uname = f"@{html_escape(identity['username'])}" if identity.get("username") else f"ID {tg_id}"
+            background_tasks.add_task(
+                notify_admins,
+                f"⚠️ <b>Попытка подбора пароля старосты!</b>\nПользователь: {uname}\nIP: <code>{html_escape(ip)}</code>",
+            )
+        raise HTTPException(status_code=401, detail="Неверный пароль старосты")
+
+    _admin_fail_tracker.pop(lock_key_ip, None)
+    _admin_fail_tracker.pop(lock_key_tg, None)
+    _admin_lock_until.pop(lock_key_ip, None)
+    _admin_lock_until.pop(lock_key_tg, None)
+
     user = (await db.execute(select(User).where(User.telegram_id == tg_id))).scalar_one_or_none()
     if user:
         if user.is_blocked or user.access_status == "blocked":
@@ -1369,12 +1501,15 @@ async def admin_login(
         user = User(
             telegram_id=tg_id, full_name=full_name, username=identity.get("username"),
             role="admin", notify_enabled=True, profile_completed=True, is_active=True,
-            is_guest=False, is_blocked=False, access_status="approved",
+            is_guest=False, ever_guest=False, is_blocked=False, access_status="approved",
         )
         db.add(user)
     user.role, user.is_guest, user.is_active, user.profile_completed, user.access_status = "admin", False, True, True, "approved"
     await db.commit()
     await db.refresh(user)
+    if not (ADMIN_TELEGRAM_ID.isdigit() and int(ADMIN_TELEGRAM_ID) == tg_id):
+        uname = f"@{html_escape(user.username)}" if user.username else f"ID {tg_id}"
+        background_tasks.add_task(notify_admins, f"🔐 Вход в режим старосты выполнен: <b>{html_escape(user.full_name)}</b> ({uname})")
     sub_map = await get_student_subgroup_map(db)
     return {"status": "ok", "role": "admin", "user": serialize_user(user, sub_map.get(user.id))}
 
@@ -1406,18 +1541,22 @@ async def list_users(include_blocked: bool = False, admin: User = Depends(requir
 
 @app.get("/api/users/guests")
 async def list_guests(admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    stmt = select(User).where(User.is_blocked == False, User.is_guest == True, User.access_status == "guest").order_by(User.full_name.asc())
+    stmt = (
+        select(User)
+        .where(or_(User.ever_guest == True, User.access_status == "guest"))
+        .order_by(User.is_blocked.asc(), User.full_name.asc())
+    )
     return [serialize_user(u) for u in (await db.execute(stmt)).scalars().all()]
 
 
 @app.post("/api/users/manual")
 async def add_manual_student(payload: ProfileUpdateRequest, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    fio = clean_fio_line(payload.full_name)
+    fio = clean_fio_line(payload.full_name)[:120]
     if len(fio) < 2:
         raise HTTPException(status_code=400, detail="Введите ФИО студента")
     if norm_fio(fio) in PHANTOM_NAMES:
         raise HTTPException(status_code=400, detail="Тестовое имя запрещено")
-    new_user = User(telegram_id=-int(uuid.uuid4().int % 1_000_000_000), full_name=fio, role="student", notify_enabled=False, profile_completed=True, is_active=False, is_guest=False, is_blocked=False, access_status="approved")
+    new_user = User(telegram_id=-int(uuid.uuid4().int % 1_000_000_000), full_name=fio, role="student", notify_enabled=False, profile_completed=True, is_active=False, is_guest=False, ever_guest=False, is_blocked=False, access_status="approved")
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
@@ -1427,14 +1566,15 @@ async def add_manual_student(payload: ProfileUpdateRequest, admin: User = Depend
 
 @app.post("/api/users/import")
 async def bulk_import_students(payload: BulkImportRequest, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    lines = [clean_fio_line(line) for line in payload.lines.splitlines() if clean_fio_line(line)]
+    raw_lines = payload.lines.splitlines()[:200]
+    lines = [clean_fio_line(line)[:120] for line in raw_lines if clean_fio_line(line)]
     existing = {norm_fio(u.full_name) for u in (await db.execute(select(User).where(User.is_guest == False, User.access_status == "approved"))).scalars().all()}
     added = 0
     for fio in lines:
         nf = norm_fio(fio)
         if len(fio) < 2 or nf in existing or nf in PHANTOM_NAMES:
             continue
-        db.add(User(telegram_id=-int(uuid.uuid4().int % 1_000_000_000), full_name=fio, role="student", notify_enabled=False, profile_completed=True, is_active=False, is_guest=False, is_blocked=False, access_status="approved"))
+        db.add(User(telegram_id=-int(uuid.uuid4().int % 1_000_000_000), full_name=fio, role="student", notify_enabled=False, profile_completed=True, is_active=False, is_guest=False, ever_guest=False, is_blocked=False, access_status="approved"))
         existing.add(nf)
         added += 1
     await db.commit()
@@ -1453,7 +1593,7 @@ async def update_student_admin(
     if not target:
         raise HTTPException(status_code=404, detail="Студент не найден")
     if payload.full_name is not None and len(clean_fio_line(payload.full_name)) >= 2:
-        target.full_name = clean_fio_line(payload.full_name)
+        target.full_name = clean_fio_line(payload.full_name)[:120]
         target.profile_completed = True
     if payload.is_blocked is not None:
         if target.id == admin.id and payload.is_blocked:
@@ -1472,6 +1612,8 @@ async def update_student_admin(
         else:
             target.access_status = "guest" if target.is_guest else "approved"
             target.is_active = target.telegram_id > 0
+            if target.is_guest:
+                target.ever_guest = True
             blocked_reqs = (await db.execute(
                 select(AuthRequest).where(AuthRequest.telegram_id == target.telegram_id, AuthRequest.status == "blocked")
             )).scalars().all()
@@ -1486,7 +1628,8 @@ async def update_student_admin(
                     markup,
                 )
     if payload.deputy_hours is not None:
-        target.deputy_until = None if payload.deputy_hours <= 0 else datetime.utcnow() + timedelta(hours=payload.deputy_hours)
+        hours = min(max(payload.deputy_hours, 0), 24 * 30)
+        target.deputy_until = None if hours <= 0 else datetime.utcnow() + timedelta(hours=hours)
     await db.commit()
     await db.refresh(target)
     sub_map = await get_student_subgroup_map(db)
@@ -1545,7 +1688,7 @@ async def list_subjects(user: User = Depends(require_viewer), db: AsyncSession =
 
 @app.post("/api/subjects")
 async def create_subject(payload: SubjectCreate, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    name = payload.name.strip()
+    name = payload.name.strip()[:200]
     exists = (await db.execute(select(Subject).where(Subject.name == name))).scalar_one_or_none()
     if exists:
         return exists
@@ -1602,7 +1745,7 @@ async def create_schedule(payload: ScheduleCreate, background_tasks: BackgroundT
     await db.refresh(sched)
     if payload.notify:
         sub_txt = f" ({sub_val} ПГ)" if sub_val in (1, 2) else ""
-        background_tasks.add_task(broadcast_notification, f"📅 <b>Новая пара ({GROUP_NAME}){sub_txt}</b>\n📚 {subject.name}\n🗓 {payload.date} ({payload.time_start})\n🚪 {payload.room}\n📝 {payload.homework_text or 'Без ДЗ'}")
+        background_tasks.add_task(broadcast_notification, f"📅 <b>Новая пара ({html_escape(GROUP_NAME)}){sub_txt}</b>\n📚 {html_escape(subject.name)}\n🗓 {html_escape(payload.date)} ({html_escape(payload.time_start)})\n🚪 {html_escape(payload.room)}\n📝 {html_escape(payload.homework_text or 'Без ДЗ')}")
     return {"status": "ok", "id": sched.id}
 
 
@@ -1618,7 +1761,7 @@ async def update_schedule(schedule_id: int, payload: ScheduleUpdate, background_
     await db.commit()
     if payload.notify:
         subj_name = (await db.execute(select(Subject.name).where(Subject.id == sched.subject_id))).scalar_one_or_none() or "Предмет"
-        background_tasks.add_task(broadcast_notification, f"📢 <b>Изменение в расписании ({GROUP_NAME})</b>\n📚 {subj_name}\n🗓 {sched.date} ({sched.time_start})\n📝 {sched.homework_text or 'Без ДЗ'}")
+        background_tasks.add_task(broadcast_notification, f"📢 <b>Изменение в расписании ({html_escape(GROUP_NAME)})</b>\n📚 {html_escape(subj_name)}\n🗓 {html_escape(sched.date)} ({html_escape(sched.time_start)})\n📝 {html_escape(sched.homework_text or 'Без ДЗ')}")
     return {"status": "ok"}
 
 
@@ -1753,7 +1896,10 @@ async def get_journal(date_val: Optional[str] = Query(None, alias="date"), edito
 
 @app.put("/api/attendance/journal")
 async def update_journal(items: List[BulkAttendanceItem], editor: User = Depends(require_attendance_editor), db: AsyncSession = Depends(get_db)):
+    valid_statuses = {"present", "late", "absent", "excused", "unknown"}
     for item in items:
+        if item.status not in valid_statuses:
+            raise HTTPException(status_code=400, detail="Недопустимый статус")
         att = (await db.execute(select(Attendance).where(Attendance.schedule_id == item.schedule_id, Attendance.user_id == item.user_id))).scalar_one_or_none()
         if not att:
             db.add(Attendance(schedule_id=item.schedule_id, user_id=item.user_id, status=item.status, is_locked=bool(item.is_locked) if item.is_locked is not None else False))
@@ -1873,7 +2019,7 @@ async def download_material(material_id: int, user: User = Depends(require_viewe
             media_type="text/plain; charset=utf-8",
             headers={"Content-Disposition": "attachment; filename=\"download.txt\""}
         )
-    fname = mat.original_name or mat.title or "file"
+    fname = Path(mat.original_name or mat.title or "file").name
     if mat.file_data:
         return StreamingResponse(io.BytesIO(mat.file_data), media_type=mat.mime_type or "application/octet-stream", headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(fname)}"})
     if mat.telegram_file_id and bot:
@@ -1901,11 +2047,11 @@ async def send_material_to_tg(material_id: int, user: User = Depends(require_vie
     if not mat:
         raise HTTPException(status_code=404, detail="Файл не найден")
     if mat.telegram_file_id:
-        await bot.send_document(chat_id=user.telegram_id, document=mat.telegram_file_id, caption=f"📄 <b>{mat.title}</b> ({mat.category})", parse_mode="HTML")
+        await bot.send_document(chat_id=user.telegram_id, document=mat.telegram_file_id, caption=f"📄 <b>{html_escape(mat.title)}</b> ({html_escape(mat.category)})", parse_mode="HTML")
         return {"status": "ok"}
     if mat.file_data:
-        fname = mat.original_name or mat.title or "file"
-        sent = await bot.send_document(chat_id=user.telegram_id, document=BufferedInputFile(mat.file_data, filename=fname), caption=f"📄 <b>{mat.title}</b> ({mat.category})", parse_mode="HTML")
+        fname = Path(mat.original_name or mat.title or "file").name
+        sent = await bot.send_document(chat_id=user.telegram_id, document=BufferedInputFile(mat.file_data, filename=fname), caption=f"📄 <b>{html_escape(mat.title)}</b> ({html_escape(mat.category)})", parse_mode="HTML")
         if sent.document:
             mat.telegram_file_id = sent.document.file_id
             await db.commit()
@@ -1925,6 +2071,8 @@ async def upload_materials_batch(
     user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
+    if len(files) > 20:
+        raise HTTPException(status_code=400, detail="Максимум 20 файлов за один раз")
     if category not in VALID_CATEGORIES:
         category = "Другое"
     subject = (await db.execute(select(Subject).where(Subject.id == subject_id))).scalar_one_or_none()
@@ -1935,16 +2083,18 @@ async def upload_materials_batch(
     storage_target = STORAGE_CHAT_ID or (user.telegram_id if user.telegram_id > 0 else None)
 
     for f_up in files:
+        safe_name = Path(f_up.filename or "file").name[:180] or "file"
         raw_bytes = await f_up.read()
         if len(raw_bytes) > 48 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail=f"Файл {f_up.filename} больше 48 МБ (лимит Telegram)")
-        t = f"{title_prefix.strip()} — {f_up.filename}" if title_prefix.strip() and len(files) > 1 else (title_prefix.strip() or f_up.filename)
+            raise HTTPException(status_code=400, detail=f"Файл {safe_name} больше 48 МБ (лимит Telegram)")
+        t = f"{title_prefix.strip()} — {safe_name}" if title_prefix.strip() and len(files) > 1 else (title_prefix.strip() or safe_name)
+        t = t[:240]
         tg_file_id = None
         if bot and storage_target:
             try:
                 sent = await bot.send_document(
                     chat_id=storage_target,
-                    document=BufferedInputFile(raw_bytes, filename=f_up.filename),
+                    document=BufferedInputFile(raw_bytes, filename=safe_name),
                     caption=f"🗄 {subject.name} | {category} | {t}",
                     disable_notification=True
                 )
@@ -1956,17 +2106,17 @@ async def upload_materials_batch(
         db_bytes = None if tg_file_id else (raw_bytes if len(raw_bytes) <= 10 * 1024 * 1024 else None)
         db.add(Material(
             subject_id=subject_id, schedule_id=schedule_id, category=category,
-            title=t, file_path=f"/uploads/{f_up.filename}",
+            title=t, file_path=f"/uploads/{safe_name}",
             file_data=db_bytes, telegram_file_id=tg_file_id,
             mime_type=f_up.content_type or "application/octet-stream",
-            original_name=f_up.filename, uploaded_by=user.id
+            original_name=safe_name, uploaded_by=user.id
         ))
         titles.append(t)
     await db.commit()
 
     if notify and titles:
-        ftxt = "\n".join(f"• {t}" for t in titles[:10])
-        background_tasks.add_task(broadcast_notification, f"📁 <b>Новые материалы ({GROUP_NAME})</b>\n📚 {subject.name}\n🏷 {category}\n{ftxt}")
+        ftxt = "\n".join(f"• {html_escape(t)}" for t in titles[:10])
+        background_tasks.add_task(broadcast_notification, f"📁 <b>Новые материалы ({html_escape(GROUP_NAME)})</b>\n📚 {html_escape(subject.name)}\n🏷 {html_escape(category)}\n{ftxt}")
     return {"status": "ok", "count": len(titles), "titles": titles}
 
 
